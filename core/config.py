@@ -1,27 +1,36 @@
-from typing import List
-from pydantic import Field, computed_field
+from typing import List, Union, Any
+from pydantic import computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    # Telegram Bot
     BOT_TOKEN: str
-    ADMIN_IDS: List[int]
+    ADMIN_IDS: Union[str, List[int]]
     REQUIRED_CHANNEL_ID: str | int
 
-    # Database
     DB_HOST: str
     DB_PORT: int = 5432
     DB_NAME: str
     DB_USER: str
     DB_PASS: str
 
-    # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    # Payments
     ZIBAL_MERCHANT: str
     TRON_WALLET_ADDRESS: str
+    TRONGRID_API_KEY: str | None = None
+
+    @field_validator("ADMIN_IDS", mode="before")
+    @classmethod
+    def parse_admin_ids(cls, v: Any) -> List[int]:
+        if isinstance(v, str):
+            v_clean = v.strip().strip("[]")
+            if not v_clean:
+                return []
+            return [int(x.strip()) for x in v_clean.split(",") if x.strip().isdigit()]
+        if isinstance(v, list):
+            return [int(x) for x in v]
+        return []
 
     @computed_field
     @property

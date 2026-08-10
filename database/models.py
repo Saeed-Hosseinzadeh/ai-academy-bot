@@ -2,6 +2,7 @@ import enum
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import List, Optional
+
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -11,6 +12,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -21,7 +23,6 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 class Base(DeclarativeBase):
     """Base class for all SQLAlchemy 2.0 models."""
 
-    # Custom type annotation map to handle timezone-aware datetimes in PostgreSQL
     type_annotation_map = {
         datetime: DateTime(timezone=True)
     }
@@ -51,9 +52,12 @@ class LeadStatus(str, enum.Enum):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("telegram_id", name="uq_users_telegram_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True, nullable=False)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
     username: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     role: Mapped[str] = mapped_column(
@@ -79,15 +83,15 @@ class User(Base):
     )
 
     # Relationships
-    referrals: Mapped[List["User"]] = relationship(
-        "User",
-        back_populates="referrer",
-        remote_side=[telegram_id]
-    )
     referrer: Mapped[Optional["User"]] = relationship(
         "User",
         back_populates="referrals",
-        remote_side=[telegram_id],
+        foreign_keys=[referred_by],
+        remote_side=[telegram_id]
+    )
+    referrals: Mapped[List["User"]] = relationship(
+        "User",
+        back_populates="referrer",
         foreign_keys=[referred_by]
     )
 
@@ -104,8 +108,7 @@ class Product(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
-    price_irr: Mapped[int] = mapped_column(BigInteger,
-                                           nullable=False)  # BigInteger to handle large IRR Rial values safely
+    price_irr: Mapped[int] = mapped_column(BigInteger, nullable=False)
     price_usdt: Mapped[Decimal] = mapped_column(Numeric(precision=10, scale=2), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
 
@@ -122,10 +125,9 @@ class License(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     product_id: Mapped[int] = mapped_column(Integer, ForeignKey("products.id", ondelete="CASCADE"), nullable=False)
-    license_data: Mapped[str] = mapped_column(String(2000), nullable=False)  # Account details, links, keys
+    license_data: Mapped[str] = mapped_column(String(2000), nullable=False)
     is_used: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", index=True, nullable=False)
 
-    # Used by reference (Telegram ID for easy joins/history tracing)
     used_by_telegram_id: Mapped[Optional[int]] = mapped_column(
         BigInteger,
         ForeignKey("users.telegram_id", ondelete="SET NULL"),
@@ -149,7 +151,8 @@ class Invoice(Base):
     telegram_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("users.telegram_id", ondelete="CASCADE"),
-        nullable=False
+        nullable=False,
+        index=True
     )
     product_id: Mapped[int] = mapped_column(
         Integer,
@@ -157,14 +160,11 @@ class Invoice(Base):
         nullable=False
     )
     amount_irr: Mapped[int] = mapped_column(BigInteger, nullable=False)
-
-    # Using Decimal/Numeric for highly precise USDT payments matching
     amount_usdt: Mapped[Decimal] = mapped_column(Numeric(precision=16, scale=6), nullable=False)
 
-    payment_method: Mapped[str] = mapped_column(String(20), nullable=False)  # zibal, usdt, wallet
-    authority: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True,
-                                                     nullable=True)  # Zibal Authority
-    txid: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)  # USDT TxID
+    payment_method: Mapped[str] = mapped_column(String(20), nullable=False)
+    authority: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)
+    txid: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)
 
     status: Mapped[str] = mapped_column(
         String(20),
@@ -193,7 +193,7 @@ class DiscountCode(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     code: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
     discount_percent: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    discount_amount: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)  # IRR discount amount
+    discount_amount: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     max_usage: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     current_usage: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     expires_at: Mapped[datetime] = mapped_column(nullable=False)
@@ -213,8 +213,6 @@ class ConsultationLead(Base):
     )
     phone_number: Mapped[str] = mapped_column(String(20), nullable=False)
     consultation_type: Mapped[str] = mapped_column(String(100), nullable=False)
-
-    # Store answers using JSONB for performance and complex data structures (PostgreSQL native)
     user_answers: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
     status: Mapped[str] = mapped_column(
