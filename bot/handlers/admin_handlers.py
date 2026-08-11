@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from aiogram import F, Router
+from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +22,8 @@ router.message.filter(AdminFilter())
 router.callback_query.filter(AdminFilter())
 
 
-@router.message(F.text == "/admin")
+@router.message(Command("admin"))
+@router.message(F.text.lower().in_({"admin", "/admin"}))
 async def admin_panel(message: Message) -> None:
     await message.answer("به پنل مدیریت خوش آمدید:", reply_markup=get_admin_main_kb())
 

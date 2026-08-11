@@ -36,7 +36,9 @@ class UserRole(str, enum.Enum):
 class InvoiceStatus(str, enum.Enum):
     PENDING = "pending"
     PAID = "paid"
+    CANCELLED = "cancelled"
     FAILED = "failed"
+    EXPIRED = "expired"
 
 
 class PaymentMethod(str, enum.Enum):

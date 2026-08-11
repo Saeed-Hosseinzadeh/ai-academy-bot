@@ -9,13 +9,14 @@ def get_main_menu(is_admin: bool = False) -> ReplyKeyboardMarkup:
     builder = ReplyKeyboardBuilder()
 
     builder.button(text="📚 محصولات و دوره‌ها")
+    builder.button(text="🔍 پیگیری پرداخت")
     builder.button(text="🎓 درخواست مشاوره")
     builder.button(text="🔗 لینک دعوت من")
 
     if is_admin:
         builder.button(text="⚙️ پنل مدیریت")
 
-    builder.adjust(2, 1)
+    builder.adjust(2, 2, 1) if is_admin else builder.adjust(2, 2)
     return builder.as_markup(resize_keyboard=True)
 
 

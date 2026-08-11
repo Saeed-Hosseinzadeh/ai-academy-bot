@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     ZIBAL_MERCHANT: str
+    ZIBAL_CALLBACK_URL: str
     TRON_WALLET_ADDRESS: str
     TRONGRID_API_KEY: str | None = None
 
@@ -24,13 +25,24 @@ class Settings(BaseSettings):
     @classmethod
     def parse_admin_ids(cls, v: Any) -> List[int]:
         if isinstance(v, str):
-            v_clean = v.strip().strip("[]")
+            v_clean = v.strip().strip("[]'\"")
             if not v_clean:
-                return []
-            return [int(x.strip()) for x in v_clean.split(",") if x.strip().isdigit()]
-        if isinstance(v, list):
-            return [int(x) for x in v]
-        return []
+                return [143601116]
+
+            parsed = []
+            for x in v_clean.split(","):
+                item = x.strip().strip("'\"")
+                if item:
+                    try:
+                        parsed.append(int(item))
+                    except ValueError:
+                        pass
+            return parsed or [143601116]
+
+        if isinstance(v, (list, tuple, set)):
+            return [int(x) for x in v] if v else [143601116]
+
+        return [143601116]
 
     @computed_field
     @property

@@ -6,7 +6,8 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
-from sqlalchemy import select
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.keyboards.inline import get_payment_gateways_kb
@@ -62,7 +63,6 @@ async def process_buy_product(
     await state.update_data(product_id=product.id)
     await state.set_state(PaymentState.selecting_gateway)
 
-    # تبدیل قیمت ریال به تومان برای نمایش به کاربر
     price_toman = product.price_irr // 10
 
     await callback.message.edit_text(
@@ -90,7 +90,7 @@ async def process_gateway_selection(
         await callback.answer("اطلاعات درگاه نامعتبر است.", show_alert=True)
         return
 
-    gateway = data_parts[1]  # 'zibal' or 'usdt'
+    gateway = data_parts[1]
     try:
         product_id = int(data_parts[2])
     except ValueError:
@@ -121,7 +121,17 @@ async def process_gateway_selection(
         await callback.answer("محصول ناموجود یا غیرفعال است.", show_alert=True)
         return
 
-    # ثبت فاکتور جدید بر اساس مدل دقیق Invoice
+    # ۱. لغو فاکتورهای معلق قبلی کاربر برای جلوگیری از ایجاد فاکتورهای تکراری
+    await session.execute(
+        update(Invoice)
+        .where(
+            Invoice.telegram_id == user.telegram_id,
+            Invoice.status == InvoiceStatus.PENDING.value,
+        )
+        .values(status=InvoiceStatus.CANCELLED.value)
+    )
+
+    # ۲. ایجاد فاکتور جدید
     new_invoice = Invoice(
         telegram_id=user.telegram_id,
         product_id=product.id,
@@ -138,14 +148,16 @@ async def process_gateway_selection(
         return
 
     if gateway == PaymentMethod.ZIBAL.value:
-        # تبدیل قیمت ریال به تومان جهت ارسال به زیبال
         amount_toman = product.price_irr // 10
         payment_url, authority = await create_zibal_payment(
+            merchant=config.ZIBAL_MERCHANT,
             amount=amount_toman,
+            callback_url=config.ZIBAL_CALLBACK_URL,
             order_id=new_invoice.id,
             description=f"خرید {product.name} توسط کاربر {user.telegram_id}",
         )
-        if not payment_url:
+
+        if not authority and not payment_url:
             new_invoice.status = InvoiceStatus.FAILED.value
             await _safe_commit(session)
             await callback.message.edit_text(
@@ -154,43 +166,114 @@ async def process_gateway_selection(
             await state.clear()
             return
 
-        new_invoice.authority = str(authority)
+        raw_val = str(authority or payment_url).strip().rstrip("/")
+        track_id = raw_val.split("/")[-1]
+        start_url = f"https://gateway.zibal.ir/start/{track_id}"
+
+        new_invoice.authority = str(track_id)
         await _safe_commit(session)
 
         await state.update_data(invoice_id=new_invoice.id)
         await state.set_state(PaymentState.awaiting_payment)
 
+        pay_kb = InlineKeyboardBuilder()
+        pay_kb.button(text="💳 ورود به درگاه پرداخت زیبال", url=start_url)
+        pay_kb.button(text="❌ انصراف", callback_data="cancel_payment")
+        pay_kb.adjust(1)
+
         await callback.message.edit_text(
-            f"🔗 <b>لینک پرداخت زیبال صادر شد:</b>\n\n"
-            f"مبلغ: {amount_toman:,} تومان\n"
-            f"شماره فاکتور: <code>{new_invoice.id}</code>\n\n"
-            f"جهت تکمیل پرداخت روی لینک زیر کلیک کنید:\n"
-            f'<a href="{payment_url}">ورود به درگاه پرداخت زیبال</a>',
+            f"🔗 <b>فاکتور پرداخت زیبال صادر شد:</b>\n\n"
+            f"مبلغ: <b>{amount_toman:,} تومان</b>\n"
+            f"شماره فاکتور: <code>#{new_invoice.id}</code>\n\n"
+            f"جهت تکمیل خرید روی دکمه زیر کلیک کنید:",
             parse_mode="HTML",
-            disable_web_page_preview=True,
+            reply_markup=pay_kb.as_markup(),
         )
 
     elif gateway in (PaymentMethod.USDT.value, "tron"):
         await state.update_data(invoice_id=new_invoice.id)
         await state.set_state(PaymentState.awaiting_payment)
 
+        tron_address = getattr(
+            config,
+            "TRON_WALLET_ADDRESS",
+            getattr(config, "TRON_DEPOSIT_ADDRESS", ""),
+        )
+
+        pay_kb = InlineKeyboardBuilder()
+        pay_kb.button(text="❌ انصراف", callback_data="cancel_payment")
+
         await callback.message.edit_text(
             f"🌐 <b>پرداخت ارز دیجیتال (TRC-20 USDT):</b>\n\n"
             f"شماره فاکتور: <code>#{new_invoice.id}</code>\n"
             f"مبلغ قابل پرداخت: <b>{product.price_usdt} USDT</b>\n\n"
             f"لطفاً دقیقاً مبلغ فوق را به آدرس زیر واریز کنید:\n"
-            f"<code>{config.TRON_DEPOSIT_ADDRESS}</code>\n\n"
+            f"<code>{tron_address}</code>\n\n"
             f"⚡ پس از تراکنش، شبکه ترون به‌صورت خودکار واریزی را تایید کرده و لایسنس تحویل داده می‌شود.",
             parse_mode="HTML",
+            reply_markup=pay_kb.as_markup(),
         )
 
     await callback.answer()
 
 
+@router.callback_query(F.data == "cancel_payment")
+async def cancel_payment_callback(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    data = await state.get_data()
+    invoice_id = data.get("invoice_id")
+    if invoice_id:
+        await session.execute(
+            update(Invoice)
+            .where(
+                Invoice.id == invoice_id,
+                Invoice.status == InvoiceStatus.PENDING.value,
+            )
+            .values(status=InvoiceStatus.CANCELLED.value)
+        )
+        await _safe_commit(session)
+
+    await state.clear()
+    if callback.message:
+        await callback.message.edit_text("❌ فرآیند خرید لغو شد.")
+    await callback.answer("خرید لغو شد.")
+
+
 @router.message(PaymentState.awaiting_payment, F.text.in_({"لغو", "❌ لغو", "/cancel"}))
-async def cancel_payment_flow(message: Message, state: FSMContext) -> None:
+async def cancel_payment_flow(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    data = await state.get_data()
+    invoice_id = data.get("invoice_id")
+    if invoice_id:
+        await session.execute(
+            update(Invoice)
+            .where(
+                Invoice.id == invoice_id,
+                Invoice.status == InvoiceStatus.PENDING.value,
+            )
+            .values(status=InvoiceStatus.CANCELLED.value)
+        )
+        await _safe_commit(session)
+
     await state.clear()
     await message.answer(
         "فرآیند پرداخت لغو شد.",
         reply_markup=get_main_menu(),
+    )
+
+
+# ۳. مدیریت تمام پیام‌های غیرمنتظره کاربر در حالت انتظار پرداخت
+@router.message(PaymentState.awaiting_payment)
+async def process_unexpected_payment_input(message: Message) -> None:
+    await message.answer(
+        "⚠️ <b>شما یک پرداخت فعال در جریان دارید.</b>\n\n"
+        "لطفاً جهت تکمیل خرید، از طریق دکمه‌های پیام فاکتور اقدام کنید.\n"
+        "در صورتی که می‌خواهید فرآیند خرید را متوقف کنید، کلمه <b>«لغو»</b> را ارسال کنید یا روی دکمه <b>«❌ انصراف»</b> بزنید.",
+        parse_mode="HTML",
     )

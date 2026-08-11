@@ -14,7 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot.keyboards.inline import get_products_kb
 from bot.keyboards.reply import get_main_menu
 from bot.states.user_states import ConsultationForm
-from database.models import ConsultationLead, LeadStatus, Product, User
+from database.models import (
+    ConsultationLead,
+    Invoice,
+    InvoiceStatus,
+    LeadStatus,
+    Product,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -146,6 +153,55 @@ async def show_products(
         "لطفا محصول مورد نظر خود را انتخاب کنید:",
         reply_markup=get_products_kb(products),
     )
+
+
+# استعلام وضعیت آخرین فاکتور کاربر
+@router.message(F.text.in_({"🔍 پیگیری پرداخت", "پیگیری پرداخت"}))
+async def check_user_payments(
+    message: Message,
+    session: AsyncSession,
+    state: FSMContext,
+) -> None:
+    await state.clear()
+
+    if message.from_user is None:
+        return
+
+    stmt = (
+        select(Invoice, Product)
+        .join(Product, Invoice.product_id == Product.id)
+        .where(Invoice.telegram_id == message.from_user.id)
+        .order_by(Invoice.created_at.desc())
+        .limit(1)
+    )
+    result = (await session.execute(stmt)).first()
+
+    if not result:
+        await message.answer("شما هیچ فاکتور یا پرداختی در سیستم ندارید.")
+        return
+
+    invoice, product = result
+
+    if invoice.status == InvoiceStatus.PAID.value:
+        await message.answer(
+            f"✅ <b>آخرین پرداخت شما موفق بوده است.</b>\n\n"
+            f"📦 محصول: {product.name}\n"
+            f"🧾 شماره فاکتور: <code>#{invoice.id}</code>\n"
+            f"🔑 لایسنس/دسترسی شما فعال است.",
+            parse_mode="HTML",
+        )
+    elif invoice.status == InvoiceStatus.PENDING.value:
+        await message.answer(
+            f"⏳ <b>شما یک فاکتور معلق دارید:</b>\n\n"
+            f"📦 محصول: {product.name}\n"
+            f"🧾 شماره فاکتور: <code>#{invoice.id}</code>\n\n"
+            f"در صورتی که مبلغ از حساب شما کسر شده اما سفارش ثبت نشده، تا ۲۰ دقیقه آینده به‌صورت خودکار توسط بانک/شبکه استرداد داده می‌شود.",
+            parse_mode="HTML",
+        )
+    else:
+        await message.answer(
+            f"ℹ️ آخرین فاکتور شما (<code>#{invoice.id}</code>) در وضعیت <b>{invoice.status}</b> قرار دارد."
+        )
 
 
 @router.message(F.text.in_({"🔗 لینک دعوت من", "لینک دعوت"}))
