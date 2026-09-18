@@ -1,11 +1,11 @@
 import asyncio
 from sqlalchemy import select
-from core.database import async_session
+from core.database import async_session_factory
 from database.models import Category, Product
 
 
 async def seed_database():
-    async with async_session() as session:
+    async with async_session_factory() as session:
         print("🌱 در حال ساخت دسته‌بندی‌ها...")
 
         # ۱. تعریف و ثبت دسته‌بندی‌ها
