@@ -240,22 +240,23 @@ async def wallet_deposit(callback: CallbackQuery) -> None:
 async def wallet_stats(
         callback: CallbackQuery,
         session: AsyncSession,
-        user: User | None = None,
 ) -> None:
-    result = await session.execute(
-        select(User)
-        .where(User.telegram_id == callback.from_user.id)
-        .options(selectinload(User.referrals))
-    )
-    user = result.scalar_one_or_none()
+    # ۱. دریافت کاربر جاری
+    user_stmt = select(User).where(User.telegram_id == callback.from_user.id)
+    user = (await session.execute(user_stmt)).scalar_one_or_none()
+
     if user is None:
         await callback.answer("حساب شما یافت نشد.", show_alert=True)
         return
 
+    # ۲. محاسبه مستقیم تعداد زیرمجموعه‌ها در دیتابیس (بدون selectinload)
+    count_stmt = select(func.count(User.id)).where(User.referred_by_id == user.id)
+    referral_count = (await session.execute(count_stmt)).scalar_one_or_none() or 0
+
     await callback.answer()
     await callback.message.answer(
         "⚡ <b>آمار زیرمجموعه‌ها</b>\n\n"
-        f"👥 تعداد دعوت‌شدگان: {len(user.referrals)} نفر\n"
+        f"👥 تعداد دعوت‌شدگان: {referral_count} نفر\n"
         f"💳 موجودی فعلی کیف پول شما: {user.wallet_balance} واحد\n\n"
         "<i>(کمیسیون خریدهای زیرمجموعه به صورت خودکار به کیف پول شما اضافه می‌شود)</i>",
         parse_mode="HTML",

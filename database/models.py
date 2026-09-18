@@ -33,7 +33,7 @@ from sqlalchemy.orm import (
     mapped_column,
     relationship,
 )
-
+from decimal import Decimal
 
 # ---------------------------------------------------------------------------
 # Base
@@ -163,8 +163,8 @@ class User(TimestampMixin, Base):
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    wallet_balance: Mapped[float] = mapped_column(
-        Numeric(18, 4), default=0, nullable=False
+    wallet_balance: Mapped[Decimal] = mapped_column(
+        Numeric(18, 4), default=Decimal("0.0000"), nullable=False
     )
 
     referral_code: Mapped[str] = mapped_column(
@@ -217,9 +217,9 @@ class Product(TimestampMixin, Base):
     slug: Mapped[str] = mapped_column(String(256), unique=True, nullable=False, index=True)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
-    # Dual currency pricing
-    price_irr: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False, default=0.0)
-    price_usdt: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True, default=0.0)
+    # Dual currency pricing - تغییر به Decimal
+    price_irr: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal("0.0000"))
+    price_usdt: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True, default=Decimal("0.0000"))
 
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     meta: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
@@ -228,9 +228,9 @@ class Product(TimestampMixin, Base):
         Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True
     )
 
-    # Backwards compatibility property
+    # Backwards compatibility property - تغییر تایپ خروجی به Decimal
     @property
-    def price(self) -> float:
+    def price(self) -> Decimal:
         return self.price_irr
 
     # Relationships
@@ -278,8 +278,11 @@ class DiscountCode(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
-    discount_percent: Mapped[Optional[float]] = mapped_column(Numeric(5, 2), nullable=True)
-    discount_amount: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True)
+
+    # تغییر فیلدهای درصد و مبلغ تخفیف به Decimal
+    discount_percent: Mapped[Optional[Decimal]] = mapped_column(Numeric(5, 2), nullable=True)
+    discount_amount: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True)
+
     max_usage: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     used_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -299,12 +302,12 @@ class Invoice(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # Base amount
-    amount: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False)
+    # Base amount - تغییر به Decimal
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
 
-    # Currency-specific amounts
-    amount_irr: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True)
-    amount_usdt: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True)
+    # Currency-specific amounts - تغییر به Decimal
+    amount_irr: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True)
+    amount_usdt: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True)
 
     status: Mapped[InvoiceStatus] = mapped_column(
         SqlEnum(InvoiceStatus, native_enum=False),
@@ -351,8 +354,10 @@ class Order(TimestampMixin, Base):
         nullable=False,
     )
     quantity: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
-    unit_price: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False)
-    total_price: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False)
+
+    # تغییر قیمت واحد و قیمت کل به Decimal
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    total_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
 
     user_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True

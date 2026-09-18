@@ -230,27 +230,25 @@ async def _resolve_product(product_id: int, session: AsyncSession) -> Product | 
 
 
 async def _get_fsm_prices(
-        state: FSMContext,
-        product: Product,
+    state: FSMContext,
+    product: Product,
 ) -> tuple[Decimal, Decimal]:
-    """
-    Pull final prices from FSM state when present (discount already applied),
-    otherwise fall back to the raw product price.
-    """
     data = await state.get_data()
 
     irr_raw = data.get("final_price_irr_dec") or data.get("final_price_irr")
     usdt_raw = data.get("final_price_usdt_dec") or data.get("final_price_usdt")
 
-    if irr_raw is not None:
-        price_irr = Decimal(str(irr_raw)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    else:
-        price_irr = Decimal(str(product.price)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    price_irr = (
+        Decimal(str(irr_raw)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if irr_raw is not None
+        else Decimal(str(product.price_irr)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
 
-    if usdt_raw is not None:
-        price_usdt = Decimal(str(usdt_raw)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    else:
-        price_usdt = Decimal(str(product.price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    price_usdt = (
+        Decimal(str(usdt_raw)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if usdt_raw is not None
+        else Decimal(str(product.price_usdt or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    )
 
     return price_irr, price_usdt
 
@@ -565,28 +563,28 @@ async def handle_pay_wallet(
         await callback.answer("❌ شناسه محصول نامعتبر است", show_alert=True)
         return
 
-    data = await state.get_data()
-    state_product_id = data.get("product_id")
-
-    if state_product_id and int(state_product_id) != callback_product_id:
-        await callback.answer("❌ این فاکتور منقضی شده است. لطفاً دوباره تلاش کنید.", show_alert=True)
-        await state.clear()
-        await callback.message.delete()
-        return
-
+    # ... بخش بررسی محصول و FSM ...
     product = await _resolve_product(callback_product_id, session)
     if not product:
         await callback.answer("❌ محصول یافت نشد یا غیرفعال است", show_alert=True)
         await state.clear()
         return
 
-    user = await _resolve_user(callback.from_user.id, session)
+    # ✅ قفل کردن سطر کاربر در دیتابیس با with_for_update
+    stmt = (
+        select(User)
+        .where(User.telegram_id == callback.from_user.id)
+        .with_for_update()
+    )
+    user = (await session.execute(stmt)).scalar_one_or_none()
+
     if not user:
         await callback.answer("❌ حساب کاربری شما یافت نشد. لطفاً دوباره /start بزنید.", show_alert=True)
         return
 
     price_irr, _ = await _get_fsm_prices(state, product)
     wallet_balance = Decimal(str(user.wallet_balance)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+
 
     if wallet_balance < price_irr:
         shortage = price_irr - wallet_balance
