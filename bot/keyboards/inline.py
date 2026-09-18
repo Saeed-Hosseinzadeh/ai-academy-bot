@@ -1,40 +1,65 @@
+# ===========================================================================
+# bot/keyboards/inline.py
+# ---------------------------------------------------------------------------
+# Inline keyboards used across user-facing handlers.
+# ===========================================================================
+
 from __future__ import annotations
 
-from typing import List
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from database.models import Product
 
 
-def get_products_kb(products: List[Product]) -> InlineKeyboardMarkup:
-    """ساخت کیبورد شیشه‌ای لیست محصولات"""
+# ===========================================================================
+# Generic / shared keyboards
+# ===========================================================================
+def get_cancel_inline_keyboard() -> InlineKeyboardMarkup:
+    """Single 'cancel' button used inside FSM input steps."""
     builder = InlineKeyboardBuilder()
-    for product in products:
-        # تبدیل قیمت ریالی دیتابیس به تومان جهت نمایش
-        price_toman = product.price_irr // 10
-
-        builder.button(
-            text=f"🛒 {product.name} - {price_toman:,} تومان",
-            callback_data=f"buy_{product.id}",
-        )
+    builder.button(text="❌ انصراف", callback_data="cancel_action")
     builder.adjust(1)
     return builder.as_markup()
 
 
-def get_payment_gateways_kb(product_id: int) -> InlineKeyboardMarkup:
-    """ساخت کیبورد انتخاب درگاه پرداخت (زیبال / ترون)"""
+def get_back_inline_keyboard(callback_data: str = "back_to_main") -> InlineKeyboardMarkup:
+    """Single 'back' button, defaults to returning to the main menu."""
     builder = InlineKeyboardBuilder()
-    builder.button(
-        text="💳 پرداخت ریالی (زیبال)",
-        callback_data=f"pay_zibal_{product_id}",
-    )
-    builder.button(
-        text="🪙 پرداخت با تتر (USDT - TRC20)",
-        callback_data=f"pay_tron_{product_id}",
-    )
-    builder.button(
-        text="❌ انصراف",
-        callback_data="cancel_payment",
-    )
+    builder.button(text="🔙 بازگشت", callback_data=callback_data)
     builder.adjust(1)
+    return builder.as_markup()
+
+
+# ===========================================================================
+# Wallet / Affiliate menu
+# ===========================================================================
+def wallet_keyboard() -> InlineKeyboardMarkup:
+    """Main wallet / affiliate menu keyboard."""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="💰 افزایش اعتبار", callback_data="wallet_deposit")
+    builder.button(text="📤 درخواست برداشت", callback_data="wallet_withdraw")
+    builder.button(text="📊 آمار زیرمجموعه‌ها", callback_data="wallet_stats")
+    builder.button(text="🔙 بازگشت", callback_data="back_to_main")
+    builder.adjust(1, 1, 1, 1)
+    return builder.as_markup()
+
+
+# ===========================================================================
+# Withdrawal FSM keyboards
+# ===========================================================================
+def payout_method_keyboard() -> InlineKeyboardMarkup:
+    """Select the payout method for a withdrawal request."""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="💠 TRC20 (ترون)", callback_data="payout_trc20")
+    builder.button(text="🏦 شماره شبا", callback_data="payout_sheba")
+    builder.button(text="❌ انصراف", callback_data="cancel_action")
+    builder.adjust(1, 1, 1)
+    return builder.as_markup()
+
+
+def confirm_withdrawal_keyboard() -> InlineKeyboardMarkup:
+    """Final confirmation step for a withdrawal request."""
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ تأیید درخواست", callback_data="confirm_withdraw")
+    builder.button(text="❌ انصراف", callback_data="cancel_withdraw")
+    builder.adjust(1, 1)
     return builder.as_markup()

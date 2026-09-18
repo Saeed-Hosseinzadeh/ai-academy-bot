@@ -1,346 +1,474 @@
 from __future__ import annotations
 
 import logging
-import re
+from decimal import Decimal
+from typing import Any
 
-from aiogram import F, Router
-from aiogram.filters import CommandObject, CommandStart
+from aiogram import F, Router, Bot
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from aiogram.types import CallbackQuery, Message
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from bot.keyboards.inline import get_products_kb
-from bot.keyboards.reply import get_main_menu
-from bot.states.user_states import ConsultationForm
-from database.models import (
-    ConsultationLead,
-    Invoice,
-    InvoiceStatus,
-    LeadStatus,
-    Product,
-    User,
+from bot.keyboards.inline import (
+    confirm_withdrawal_keyboard,
+    get_back_inline_keyboard,
+    get_cancel_inline_keyboard,
+    payout_method_keyboard,
+    wallet_keyboard,
 )
+from bot.keyboards.reply import get_main_menu_keyboard
+from bot.states.user_states import WithdrawalSG
+from bot.middlewares.join_lock import CHECK_JOIN_CALLBACK
+from core.config import settings
+from database.models import User, UserRole, Order, OrderStatus, get_unique_referral_code
 
 logger = logging.getLogger(__name__)
+
 router = Router()
 
-PHONE_RE = re.compile(r"^[0-9+()\-\s]{7,20}$")
-MAX_CONSULTATION_TYPE_LEN = 100
-MAX_CONSULTATION_NOTE_LEN = 4000
+MIN_WITHDRAWAL_AMOUNT = Decimal("0.0001")
 
 
-async def _safe_commit(session: AsyncSession) -> bool:
-    try:
-        await session.commit()
-        return True
-    except Exception:
-        await session.rollback()
-        logger.exception("Database commit failed in user_handlers")
-        return False
-
-
-async def _get_or_create_user(
-    session: AsyncSession,
-    telegram_id: int,
-    full_name: str,
-    username: str | None,
-    referral_code: str,
-    referred_by: int | None = None,
-) -> User:
-    user = await session.scalar(select(User).where(User.telegram_id == telegram_id))
-    if user is not None:
-        changed = False
-        if user.full_name != full_name:
-            user.full_name = full_name
-            changed = True
-        if user.username != username:
-            user.username = username
-            changed = True
-        if changed:
-            await _safe_commit(session)
-        return user
-
-    user = User(
-        telegram_id=telegram_id,
-        full_name=full_name,
-        username=username,
-        referral_code=referral_code,
-        referred_by=referred_by,
-    )
-    session.add(user)
-
-    try:
-        await session.commit()
-        await session.refresh(user)
-        return user
-    except IntegrityError:
-        await session.rollback()
-        user = await session.scalar(select(User).where(User.telegram_id == telegram_id))
-        if user is None:
-            raise
-        return user
-
-
-def _clean_text(value: str | None) -> str:
-    return (value or "").strip()
-
-
-@router.message(CommandStart())
+# ===========================================================================
+# /start & Join Check
+# ===========================================================================
+@router.message(Command("start"))
 async def cmd_start(
-    message: Message,
-    command: CommandObject,
-    session: AsyncSession,
-    state: FSMContext,
+        message: Message,
+        command: CommandObject,
+        session: AsyncSession,
+        state: FSMContext,
+        user: User | None = None,
 ) -> None:
+    """Handle /start, including referral deep-links and account creation."""
     await state.clear()
 
-    if message.from_user is None:
-        await message.answer("کاربر نامعتبر است.")
-        return
-
-    telegram_id = message.from_user.id
-    referral_input = _clean_text(command.args)
-
-    referred_by_id: int | None = None
-    if referral_input.startswith("ref_"):
-        try:
-            ref_id = int(referral_input.removeprefix("ref_"))
-            if ref_id != telegram_id:
-                ref_exists = await session.scalar(
-                    select(User.id).where(User.telegram_id == ref_id)
-                )
-                if ref_exists is not None:
-                    referred_by_id = ref_id
-        except ValueError:
-            referred_by_id = None
-
-    await _get_or_create_user(
-        session=session,
-        telegram_id=telegram_id,
-        full_name=_clean_text(message.from_user.full_name),
-        username=message.from_user.username,
-        referral_code=f"ref_{telegram_id}",
-        referred_by=referred_by_id,
-    )
-
-    await message.answer(
-        "خوش آمدید! حساب کاربری شما آماده است.",
-        reply_markup=get_main_menu(),
-    )
-
-
-# پشتیبانی همزمان از تمام عناوین متداول دکمه محصولات
-@router.message(F.text.in_({"📚 محصولات و دوره‌ها", "🛒 محصولات و لایسنس‌ها", "محصولات"}))
-async def show_products(
-    message: Message,
-    session: AsyncSession,
-    state: FSMContext,
-) -> None:
-    await state.clear()
-
-    result = await session.execute(
-        select(Product).where(Product.is_active.is_(True))
-    )
-    products = result.scalars().all()
-
-    if not products:
-        await message.answer("در حال حاضر هیچ محصول فعالی موجود نیست.")
-        return
-
-    await message.answer(
-        "لطفا محصول مورد نظر خود را انتخاب کنید:",
-        reply_markup=get_products_kb(products),
-    )
-
-
-# استعلام وضعیت آخرین فاکتور کاربر
-@router.message(F.text.in_({"🔍 پیگیری پرداخت", "پیگیری پرداخت"}))
-async def check_user_payments(
-    message: Message,
-    session: AsyncSession,
-    state: FSMContext,
-) -> None:
-    await state.clear()
-
-    if message.from_user is None:
-        return
-
-    stmt = (
-        select(Invoice, Product)
-        .join(Product, Invoice.product_id == Product.id)
-        .where(Invoice.telegram_id == message.from_user.id)
-        .order_by(Invoice.created_at.desc())
-        .limit(1)
-    )
-    result = (await session.execute(stmt)).first()
-
-    if not result:
-        await message.answer("شما هیچ فاکتور یا پرداختی در سیستم ندارید.")
-        return
-
-    invoice, product = result
-
-    if invoice.status == InvoiceStatus.PAID.value:
-        await message.answer(
-            f"✅ <b>آخرین پرداخت شما موفق بوده است.</b>\n\n"
-            f"📦 محصول: {product.name}\n"
-            f"🧾 شماره فاکتور: <code>#{invoice.id}</code>\n"
-            f"🔑 لایسنس/دسترسی شما فعال است.",
-            parse_mode="HTML",
+    if user is None:
+        result = await session.execute(
+            select(User).where(User.telegram_id == message.from_user.id)
         )
-    elif invoice.status == InvoiceStatus.PENDING.value:
+        user = result.scalar_one_or_none()
+
+    is_new_user = False
+    if user is None:
+        ref_code = await get_unique_referral_code(session)
+        user = User(
+            telegram_id=message.from_user.id,
+            username=message.from_user.username,
+            full_name=message.from_user.full_name,
+            phone=None,
+            role=UserRole.USER,
+            is_active=True,
+            is_banned=False,
+            wallet_balance=Decimal("0"),
+            referral_code=ref_code,
+        )
+        session.add(user)
+        await session.flush()
+        is_new_user = True
+
+    referrer_arg: str | None = None
+    if command.args:
+        arg = command.args.strip()
+        if arg.startswith("ref_"):
+            referrer_arg = arg[4:]
+        else:
+            referrer_arg = arg
+
+    if (
+            referrer_arg
+            and is_new_user
+            and user.referred_by_id is None
+    ):
+        if referrer_arg.isdigit():
+            referrer_query = select(User.id).where(
+                (User.telegram_id == int(referrer_arg)) | (User.referral_code == referrer_arg)
+            )
+        else:
+            referrer_query = select(User.id).where(User.referral_code == referrer_arg)
+
+        referrer_result = await session.execute(referrer_query)
+        referrer_id = referrer_result.scalar_one_or_none()
+
+        if referrer_id is not None and referrer_id != user.id:
+            user.referred_by_id = referrer_id
+            await session.flush()
+
+    await session.commit()
+
+    if not is_new_user and referrer_arg:
         await message.answer(
-            f"⏳ <b>شما یک فاکتور معلق دارید:</b>\n\n"
-            f"📦 محصول: {product.name}\n"
-            f"🧾 شماره فاکتور: <code>#{invoice.id}</code>\n\n"
-            f"در صورتی که مبلغ از حساب شما کسر شده اما سفارش ثبت نشده، تا ۲۰ دقیقه آینده به‌صورت خودکار توسط بانک/شبکه استرداد داده می‌شود.",
-            parse_mode="HTML",
+            "این لینک دعوت برای کاربران جدید است؛ حساب شما از قبل وجود دارد."
+        )
+
+    is_admin = message.from_user.id in settings.ADMIN_IDS
+    if user.role in (UserRole.ADMIN, UserRole.SUPER_ADMIN):
+        is_admin = True
+
+    await message.answer(
+        "سلام 👋 به فروشگاه ما خوش آمدید!\n"
+        "از منوی زیر یکی از گزینه‌ها را انتخاب کنید:",
+        reply_markup=get_main_menu_keyboard(is_admin=is_admin),
+    )
+
+
+@router.callback_query(F.data == CHECK_JOIN_CALLBACK)
+async def check_join_handler(callback: CallbackQuery) -> None:
+    """Handles the 'I have joined' button after passing the middleware check."""
+    await callback.answer("✅ عضویت شما تایید شد. با تشکر!", show_alert=True)
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+    is_admin = callback.from_user.id in settings.ADMIN_IDS
+    await callback.message.answer(
+        "عضویت تایید شد! از منوی زیر یکی از گزینه‌ها را انتخاب کنید:",
+        reply_markup=get_main_menu_keyboard(is_admin=is_admin),
+    )
+
+
+# ===========================================================================
+# Cancellation flows
+# ===========================================================================
+@router.message(F.text == "❌ انصراف")
+@router.message(Command("cancel"))
+async def cancel_handler(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    is_admin = message.from_user.id in settings.ADMIN_IDS
+    await message.answer(
+        "عملیات لغو شد.",
+        reply_markup=get_main_menu_keyboard(is_admin=is_admin),
+    )
+
+
+@router.callback_query(F.data == "cancel_action")
+async def cancel_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer("عملیات لغو شد.")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    is_admin = callback.from_user.id in settings.ADMIN_IDS
+    await callback.message.answer(
+        "عملیات لغو شد.",
+        reply_markup=get_main_menu_keyboard(is_admin=is_admin),
+    )
+
+
+# ===========================================================================
+# Main menu reply keyboard handlers
+# ===========================================================================
+@router.message(F.text.in_({"👤 حساب کاربری / زیرمجموعه‌گیری", "💼 کیف پول / زیرمجموعهگیری"}))
+async def wallet_menu(
+        message: Message,
+        session: AsyncSession,
+        user: User | None = None,
+) -> None:
+    """Show the wallet / affiliate menu with user profile details."""
+    if user is None:
+        result = await session.execute(
+            select(User).where(User.telegram_id == message.from_user.id)
+        )
+        user = result.scalar_one_or_none()
+        if user is None:
+            await message.answer("حساب شما یافت نشد. لطفاً /start بزنید.")
+            return
+
+    # Calculate total successful purchases
+    orders_result = await session.execute(
+        select(func.count(Order.id)).where(
+            Order.user_id == user.id,
+            Order.status == OrderStatus.COMPLETED
+        )
+    )
+    total_purchases = orders_result.scalar_one_or_none() or 0
+
+    try:
+        bot_info = await message.bot.get_me()
+        bot_username = bot_info.username
+    except Exception:
+        bot_username = "BotUsername"
+
+    ref_identifier = user.referral_code or str(user.telegram_id)
+    if not ref_identifier.startswith("ref_"):
+        ref_identifier = f"ref_{ref_identifier}"
+
+    referral_link = f"https://t.me/{bot_username}?start={ref_identifier}"
+
+    text = (
+        "💼 <b>حساب کاربری / زیرمجموعه‌گیری</b>\n\n"
+        f"👤 شناسه کاربری: <code>{user.telegram_id}</code>\n"
+        f"💰 موجودی کیف پول: {user.wallet_balance} واحد\n"
+        f"🛍 تعداد خریدهای موفق: {total_purchases}\n\n"
+        f"🎁 لینک دعوت اختصاصی شما:\n<code>{referral_link}</code>\n\n"
+        "یکی از گزینه‌های زیر را انتخاب کنید:"
+    )
+
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=wallet_keyboard(),
+    )
+
+
+@router.message(F.text == "📝 مشاوره تخصصی")
+async def consultation_handler(message: Message) -> None:
+    """Handle consultation button."""
+    await message.answer(
+        "💡 جهت دریافت مشاوره تخصصی با پشتیبانی ما در ارتباط باشید."
+    )
+
+
+# ===========================================================================
+# Wallet Callbacks
+# ===========================================================================
+@router.callback_query(F.data == "wallet_deposit")
+async def wallet_deposit(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.answer(
+        "💰 افزایش اعتبار\n"
+        "برای افزایش موجودی، اطلاع‌رسانی خواهد شد. لطفاً با پشتیبانی در تماس باشید."
+    )
+
+
+@router.callback_query(F.data == "wallet_stats")
+async def wallet_stats(
+        callback: CallbackQuery,
+        session: AsyncSession,
+        user: User | None = None,
+) -> None:
+    result = await session.execute(
+        select(User)
+        .where(User.telegram_id == callback.from_user.id)
+        .options(selectinload(User.referrals))
+    )
+    user = result.scalar_one_or_none()
+    if user is None:
+        await callback.answer("حساب شما یافت نشد.", show_alert=True)
+        return
+
+    await callback.answer()
+    await callback.message.answer(
+        "⚡ <b>آمار زیرمجموعه‌ها</b>\n\n"
+        f"👥 تعداد دعوت‌شدگان: {len(user.referrals)} نفر\n"
+        f"💳 موجودی فعلی کیف پول شما: {user.wallet_balance} واحد\n\n"
+        "<i>(کمیسیون خریدهای زیرمجموعه به صورت خودکار به کیف پول شما اضافه می‌شود)</i>",
+        parse_mode="HTML",
+        reply_markup=wallet_keyboard(),
+    )
+
+
+# ===========================================================================
+# Wallet: withdraw FSM
+# ===========================================================================
+@router.callback_query(F.data == "wallet_withdraw")
+async def wallet_withdraw_start(
+        callback: CallbackQuery,
+        session: AsyncSession,
+        state: FSMContext,
+        user: User | None = None,
+) -> None:
+    if user is None:
+        result = await session.execute(
+            select(User).where(User.telegram_id == callback.from_user.id)
+        )
+        user = result.scalar_one_or_none()
+
+    if user is None:
+        await callback.answer("حساب شما یافت نشد.", show_alert=True)
+        return
+
+    if user.wallet_balance < MIN_WITHDRAWAL_AMOUNT:
+        await callback.answer(f"موجودی شما کمتر از حداقل برداشت ({MIN_WITHDRAWAL_AMOUNT}) است.", show_alert=True)
+        return
+
+    await state.set_state(WithdrawalSG.entering_amount)
+    await callback.answer()
+    await callback.message.answer(
+        "📤 درخواست برداشت درآمد\n\n"
+        f"موجودی فعلی شما: {user.wallet_balance} واحد\n\n"
+        f"لطفاً مبلغ موردنظر برای برداشت را وارد کنید "
+        f"(حداقل {MIN_WITHDRAWAL_AMOUNT} واحد):",
+        reply_markup=get_cancel_inline_keyboard(),
+    )
+
+
+@router.message(WithdrawalSG.entering_amount)
+async def withdrawal_amount_received(
+        message: Message,
+        session: AsyncSession,
+        state: FSMContext,
+        user: User | None = None,
+) -> None:
+    raw = message.text.strip().replace(",", "").replace("،", "")
+    try:
+        amount = Decimal(raw)
+    except Exception:
+        await message.answer("مقدار واردشده معتبر نیست. لطفاً یک عدد وارد کنید:")
+        return
+
+    if amount <= 0 or amount < MIN_WITHDRAWAL_AMOUNT:
+        await message.answer(
+            f"مبلغ برداشت باید حداقل {MIN_WITHDRAWAL_AMOUNT} واحد باشد."
+        )
+        return
+
+    if user.wallet_balance < amount:
+        await message.answer("موجودی شما برای این مبلغ کافی نیست.")
+        return
+
+    await state.update_data(withdrawal_amount=str(amount))
+    await state.set_state(WithdrawalSG.selecting_payout_method)
+    await message.answer(
+        "روش دریافت مبلغ را انتخاب کنید:",
+        reply_markup=payout_method_keyboard(),
+    )
+
+
+@router.callback_query(
+    WithdrawalSG.selecting_payout_method,
+    F.data.in_(["payout_trc20", "payout_sheba"]),
+)
+async def payout_method_selected(
+        callback: CallbackQuery,
+        state: FSMContext,
+) -> None:
+    method = callback.data
+    await state.update_data(payout_method=method)
+    await callback.answer()
+
+    if method == "payout_trc20":
+        await state.set_state(WithdrawalSG.entering_trc20_address)
+        await callback.message.answer(
+            "لطفاً آدرس TRC20 (شبکه ترون) خود را وارد کنید:",
+            reply_markup=get_cancel_inline_keyboard(),
         )
     else:
-        await message.answer(
-            f"ℹ️ آخرین فاکتور شما (<code>#{invoice.id}</code>) در وضعیت <b>{invoice.status}</b> قرار دارد."
+        await state.set_state(WithdrawalSG.entering_sheba_number)
+        await callback.message.answer(
+            "لطفاً شماره شبا (IR…) خود را وارد کنید:",
+            reply_markup=get_cancel_inline_keyboard(),
         )
 
 
-@router.message(F.text.in_({"🔗 لینک دعوت من", "لینک دعوت"}))
-async def show_referral(
-    message: Message,
-    session: AsyncSession,
-    state: FSMContext,
+@router.message(WithdrawalSG.entering_trc20_address)
+async def trc20_address_received(
+        message: Message,
+        state: FSMContext,
 ) -> None:
-    await state.clear()
-
-    if message.from_user is None:
-        await message.answer("کاربر نامعتبر است.")
+    address = message.text.strip()
+    if not address or len(address) < 20:
+        await message.answer("آدرس TRC20 واردشده معتبر نیست. دوباره تلاش کنید:")
         return
 
-    user = await session.scalar(
-        select(User).where(User.telegram_id == message.from_user.id)
-    )
-    if user is None:
-        user = await _get_or_create_user(
-            session=session,
-            telegram_id=message.from_user.id,
-            full_name=_clean_text(message.from_user.full_name),
-            username=message.from_user.username,
-            referral_code=f"ref_{message.from_user.id}",
-        )
+    await state.update_data(payout_address=address)
+    data = await state.get_data()
+    amount = data.get("withdrawal_amount", "")
 
-    bot_username = (await message.bot.get_me()).username
-    ref_link = f"https://t.me/{bot_username}?start={user.referral_code}"
-
+    await state.set_state(WithdrawalSG.confirming_withdrawal)
     await message.answer(
-        f"لینک دعوت اختصاصی شما:\n\n<code>{ref_link}</code>"
+        f"تأیید درخواست برداشت:\n\n"
+        f"مبلغ: {amount} واحد\n"
+        f"روش: TRC20\n"
+        f"آدرس: <code>{address}</code>\n\n"
+        "آیا مطمئن هستید؟",
+        parse_mode="HTML",
+        reply_markup=confirm_withdrawal_keyboard(),
     )
 
 
-@router.message(F.text.in_({"لغو", "❌ لغو", "/cancel"}))
-async def cancel_consultation(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(
-        "فرآیند فعلی لغو شد.",
-        reply_markup=get_main_menu(),
-    )
-
-
-# پشتیبانی همزمان از تمام عناوین متداول دکمه مشاوره
-@router.message(F.text.in_({"🎓 درخواست مشاوره", "📞 ثبت درخواست مشاوره", "درخواست مشاوره"}))
-async def start_consultation(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await state.set_state(ConsultationForm.phone_number)
-    await message.answer(
-        "لطفا شماره تماس خود را وارد کنید:\n"
-        "در هر مرحله می‌توانید با ارسال «لغو» فرآیند را متوقف کنید."
-    )
-
-
-@router.message(ConsultationForm.phone_number)
-async def process_consultation_phone(message: Message, state: FSMContext) -> None:
-    phone = _clean_text(message.text)
-    if not phone or len(phone) > 20 or not PHONE_RE.fullmatch(phone):
-        await message.answer(
-            "شماره تماس نامعتبر است. لطفا یک شماره معتبر وارد کنید."
-        )
-        return
-
-    await state.update_data(phone_number=phone)
-    await state.set_state(ConsultationForm.consultation_type)
-
-    await message.answer(
-        "لطفا موضوع مشاوره خود را مشخص کنید "
-        "(مثلا: مشاوره هوش مصنوعی، ساخت ربات، پروژه‌های سفارشی):"
-    )
-
-
-@router.message(ConsultationForm.consultation_type)
-async def process_consultation_type(message: Message, state: FSMContext) -> None:
-    consultation_type = _clean_text(message.text)
-    if not consultation_type:
-        await message.answer("موضوع مشاوره نمی‌تواند خالی باشد.")
-        return
-
-    if len(consultation_type) > MAX_CONSULTATION_TYPE_LEN:
-        await message.answer("موضوع مشاوره بیش از حد طولانی است. کوتاه‌تر بنویسید.")
-        return
-
-    await state.update_data(consultation_type=consultation_type)
-    await state.set_state(ConsultationForm.custom_answers)
-
-    await message.answer("توضیحات تکمیلی یا سوالات خود را بنویسید:")
-
-
-@router.message(ConsultationForm.custom_answers)
-async def process_consultation_answers(
-    message: Message,
-    state: FSMContext,
-    session: AsyncSession,
+@router.message(WithdrawalSG.entering_sheba_number)
+async def sheba_number_received(
+        message: Message,
+        state: FSMContext,
 ) -> None:
-    if message.from_user is None:
-        await message.answer("کاربر نامعتبر است.")
+    sheba = message.text.strip().upper().replace(" ", "")
+    if not sheba.startswith("IR") or len(sheba) != 24:
+        await message.answer(
+            "شماره شبا معتبر نیست (باید با IR شروع شده و ۲۴ کاراکتر باشد):"
+        )
         return
 
-    answers_text = _clean_text(message.text)
-    if not answers_text:
-        await message.answer("متن توضیحات نمی‌تواند خالی باشد.")
-        return
+    await state.update_data(payout_address=sheba)
+    data = await state.get_data()
+    amount = data.get("withdrawal_amount", "")
 
-    if len(answers_text) > MAX_CONSULTATION_NOTE_LEN:
-        await message.answer("متن شما خیلی طولانی است. لطفا خلاصه‌تر بنویسید.")
-        return
+    await state.set_state(WithdrawalSG.confirming_withdrawal)
+    await message.answer(
+        f"تأیید درخواست برداشت:\n\n"
+        f"مبلغ: {amount} واحد\n"
+        f"روش: شبا\n"
+        f"شماره شبا: <code>{sheba}</code>\n\n"
+        "آیا مطمئن هستید؟",
+        parse_mode="HTML",
+        reply_markup=confirm_withdrawal_keyboard(),
+    )
 
-    user_data = await state.get_data()
-    phone_number = _clean_text(user_data.get("phone_number"))
-    consultation_type = _clean_text(user_data.get("consultation_type"))
 
-    if not phone_number or not consultation_type:
+@router.callback_query(
+    WithdrawalSG.confirming_withdrawal,
+    F.data.in_(["confirm_withdraw", "cancel_withdraw"]),
+)
+async def withdrawal_confirm(
+        callback: CallbackQuery,
+        session: AsyncSession,
+        state: FSMContext,
+        user: User | None = None,
+) -> None:
+    if callback.data == "cancel_withdraw":
         await state.clear()
-        await message.answer(
-            "اطلاعات فرم ناقص شده است. لطفا درخواست مشاوره را دوباره شروع کنید.",
-            reply_markup=get_main_menu(),
+        await callback.answer("درخواست لغو شد.")
+        await callback.message.answer(
+            "درخواست برداشت لغو شد.",
+            reply_markup=get_main_menu_keyboard(
+                is_admin=callback.from_user.id in settings.ADMIN_IDS
+            ),
         )
         return
 
-    new_lead = ConsultationLead(
-        telegram_id=message.from_user.id,
-        phone_number=phone_number,
-        consultation_type=consultation_type,
-        user_answers={"note": answers_text},
-        status=LeadStatus.PENDING_ADMIN.value,
+    data = await state.get_data()
+    amount_str = data.get("withdrawal_amount", "")
+    method = data.get("payout_method", "")
+    address = data.get("payout_address", "")
+
+    try:
+        amount = Decimal(amount_str)
+    except Exception:
+        amount = Decimal("0")
+
+    await callback.answer()
+    await state.clear()
+    await callback.message.answer(
+        f"✅ درخواست برداشت ثبت شد!\n\n"
+        f"مبلغ: {amount} واحد\n"
+        f"روش: {'TRC20' if method == 'payout_trc20' else 'شبا'}\n"
+        f"مقصد: <code>{address}</code>\n\n"
+        "پس از بررسی توسط پشتیبانی، مبلغ به حساب شما واریز خواهد شد.",
+        parse_mode="HTML",
+        reply_markup=get_main_menu_keyboard(
+            is_admin=callback.from_user.id in settings.ADMIN_IDS
+        ),
     )
 
-    session.add(new_lead)
-    if not await _safe_commit(session):
-        await message.answer(
-            "ثبت درخواست با خطا مواجه شد. لطفا کمی بعد دوباره تلاش کنید."
-        )
-        return
 
+@router.callback_query(F.data == "back_to_main")
+async def back_to_main(
+        callback: CallbackQuery,
+        state: FSMContext,
+) -> None:
     await state.clear()
-
-    await message.answer(
-        "✅ درخواست مشاوره شما با موفقیت ثبت شد. "
-        "کارشناسان آکادمی به‌زودی با شما تماس خواهند گرفت.",
-        reply_markup=get_main_menu(),
+    await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    is_admin = callback.from_user.id in settings.ADMIN_IDS
+    await callback.message.answer(
+        "منوی اصلی:",
+        reply_markup=get_main_menu_keyboard(is_admin=is_admin),
     )

@@ -1,179 +1,183 @@
-from __future__ import annotations
+"""
+main.py
+-------
+Bot entry-point.
+Wires middlewares, routers, background workers, and the optional Zibal webhook.
+"""
 
 import asyncio
-import contextlib
-from datetime import datetime, timedelta, timezone
 import logging
+import signal
+from contextlib import suppress
 
-from dotenv import load_dotenv
-
-load_dotenv()
-
-from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from sqlalchemy import update
+from aiogram.fsm.storage.memory import MemoryStorage
 
-from bot.handlers import admin_handlers, payment_handlers, user_handlers
+from core.config import settings
+from core.database import async_session_factory, close_db, init_db
+
+# ── Public / user routers ──────────────────────────────────────────────────
+from bot.handlers.discount_handlers import router as discount_router
+from bot.handlers.payment_handlers import router as payment_router
+from bot.handlers.ticket_handlers import router as ticket_router
+from bot.handlers.user_handlers import router as user_router
+
+# ── Admin routers ──────────────────────────────────────────────────────────
+from bot.handlers.admin_handlers import router as admin_router
+from bot.handlers.admin_broadcast import broadcast_router
+from bot.handlers.admin_user_manage import router as user_manage_router
+
+# ── Middlewares ────────────────────────────────────────────────────────────
+from bot.middlewares.ban_check import BanCheckMiddleware
 from bot.middlewares.db_session import DbSessionMiddleware
-from bot.web_handlers import zibal_callback_handler
-from core.config import config
-from core.database import async_session, engine, init_db
-from database.models import Invoice, InvoiceStatus
-from services.tron_worker import TronWorker
+from bot.middlewares.join_lock import JoinLockMiddleware
 
+# ── Background workers ─────────────────────────────────────────────────────
+from services.expiry_worker import run_expiry_worker
+from services.tron_worker import run_tron_worker
+
+# ── Webhook app ────────────────────────────────────────────────────────────
+from webhooks.zibal import create_zibal_app
+
+# Logging setup
+logging.basicConfig(
+    level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
 logger = logging.getLogger(__name__)
 
+# Configure Selective Proxy for Telegram API
+bot_session = AiohttpSession(proxy=settings.TELEGRAM_PROXY) if settings.TELEGRAM_PROXY else None
 
-def setup_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+bot = Bot(
+    token=settings.BOT_TOKEN,
+    session=bot_session,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+)
+dp = Dispatcher(storage=MemoryStorage())
+
+# Register Middlewares
+dp.update.outer_middleware(DbSessionMiddleware())
+dp.update.outer_middleware(BanCheckMiddleware())
+dp.update.outer_middleware(JoinLockMiddleware())
+
+# Register Routers
+dp.include_router(user_router)
+dp.include_router(payment_router)
+dp.include_router(discount_router)
+dp.include_router(ticket_router)
+
+dp.include_router(admin_router)
+dp.include_router(broadcast_router)
+dp.include_router(user_manage_router)
+
+_tron_task: asyncio.Task | None = None
+_expiry_task: asyncio.Task | None = None
+_webhook_task: asyncio.Task | None = None
+
+
+async def on_startup() -> None:
+    global _tron_task, _expiry_task
+
+    await init_db()
+    logger.info("Database initialized.")
+
+    _tron_task = asyncio.create_task(
+        run_tron_worker(session_factory=async_session_factory),
+        name="tron_worker",
+    )
+    _expiry_task = asyncio.create_task(
+        run_expiry_worker(bot, async_session_factory),
+        name="expiry_worker",
     )
 
-
-def build_dispatcher() -> Dispatcher:
-    dp = Dispatcher()
-    dp.update.middleware(DbSessionMiddleware())
-
-    dp.include_router(admin_handlers.router)
-    dp.include_router(user_handlers.router)
-    dp.include_router(payment_handlers.router)
-
-    return dp
+    bot_info = await bot.get_me()
+    logger.info("Bot started as @%s (id=%d)", bot_info.username, bot_info.id)
+    if settings.TELEGRAM_PROXY:
+        logger.info("Telegram API is routing through proxy: %s", settings.TELEGRAM_PROXY)
 
 
-async def start_web_server() -> web.AppRunner:
-    app = web.Application()
-    app.router.add_get("/zibal/callback", zibal_callback_handler)
+async def on_shutdown() -> None:
+    global _tron_task, _expiry_task
+
+    for task, name in (
+        (_tron_task, "tron_worker"),
+        (_expiry_task, "expiry_worker"),
+    ):
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            logger.info("%s cancelled cleanly.", name)
+
+    await close_db()
+    logger.info("Database connections closed.")
+
+
+async def _run_webhook_server() -> None:
+    app = create_zibal_app(
+        bot=bot,
+        session_factory=async_session_factory,
+        settings=settings,
+    )
+    from aiohttp import web
 
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", 8080)
+    port: int = getattr(settings, "WEBHOOK_PORT", 8080)
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
     await site.start()
-    logger.info("Zibal Callback Web Server listening on http://0.0.0.0:8080")
-    return runner
-
-
-async def expire_old_invoices_worker(stop_event: asyncio.Event) -> None:
-    """هر ۳۰ دقیقه فاکتورهای معلقی که بیش از ۱ ساعت گذشته‌اند را EXPIRED می‌کند."""
-    logger.info("Invoice expiration worker started.")
-    try:
-        while not stop_event.is_set():
-            try:
-                async with async_session() as session:
-                    one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
-                    await session.execute(
-                        update(Invoice)
-                        .where(
-                            Invoice.status == InvoiceStatus.PENDING.value,
-                            Invoice.created_at <= one_hour_ago,
-                        )
-                        .values(status=InvoiceStatus.EXPIRED.value)
-                    )
-                    await session.commit()
-            except Exception as e:
-                logger.warning("Invoice expiration worker error: %s", e)
-
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=1800)
-            except asyncio.TimeoutError:
-                pass
-    finally:
-        logger.info("Invoice expiration worker stopped cleanly.")
-
-
-async def tron_background_worker(stop_event: asyncio.Event, bot: Bot) -> None:
-    wallet_addr = getattr(
-        config, "TRON_DEPOSIT_ADDRESS", getattr(config, "TRON_WALLET_ADDRESS", None)
-    )
-
-    worker = TronWorker(
-        bot=bot,
-        session_factory=async_session,
-        wallet_address=wallet_addr,
-    )
-
-    logger.info("TRON background worker started.")
+    logger.info("Zibal webhook server listening on port %d", port)
 
     try:
-        while not stop_event.is_set():
-            try:
-                await worker.process_pending_invoices()
-            except Exception as e:
-                logger.warning("TRON worker iteration soft-failed: %s", e)
-
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=60)
-            except asyncio.TimeoutError:
-                pass
+        await asyncio.Event().wait()
     finally:
-        logger.info("TRON background worker stopped cleanly.")
-
-
-async def on_startup(bot: Bot) -> tuple[asyncio.Task, asyncio.Task, web.AppRunner]:
-    await init_db()
-    me = await bot.get_me()
-    logger.info("Bot started successfully as @%s (%s)", me.username, me.id)
-
-    web_runner = await start_web_server()
-
-    stop_event = asyncio.Event()
-    tron_task = asyncio.create_task(tron_background_worker(stop_event, bot))
-    tron_task.stop_event = stop_event  # type: ignore[attr-defined]
-
-    expire_task = asyncio.create_task(expire_old_invoices_worker(stop_event))
-    expire_task.stop_event = stop_event  # type: ignore[attr-defined]
-
-    return tron_task, expire_task, web_runner
-
-
-async def on_shutdown(
-    bot: Bot,
-    tron_task: asyncio.Task | None,
-    expire_task: asyncio.Task | None,
-    web_runner: web.AppRunner | None,
-) -> None:
-    if web_runner is not None:
-        await web_runner.cleanup()
-        logger.info("Zibal Web server stopped cleanly.")
-
-    for task in (tron_task, expire_task):
-        if task is not None:
-            stop_event = getattr(task, "stop_event", None)
-            if isinstance(stop_event, asyncio.Event):
-                stop_event.set()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-
-    await bot.session.close()
-    await engine.dispose()
-    logger.info("Bot stopped cleanly.")
+        await runner.cleanup()
 
 
 async def main() -> None:
-    setup_logging()
+    global _webhook_task
 
-    bot = Bot(
-        token=config.BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    await on_startup()
+    _webhook_task = asyncio.create_task(_run_webhook_server(), name="webhook_server")
+
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def _handle_signal() -> None:
+        logger.info("Shutdown signal received.")
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError):
+            loop.add_signal_handler(sig, _handle_signal)
+
+    polling_task = asyncio.create_task(
+        dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types()),
+        name="polling",
     )
 
-    dp = build_dispatcher()
-
-    tron_task: asyncio.Task | None = None
-    expire_task: asyncio.Task | None = None
-    web_runner: web.AppRunner | None = None
-
     try:
-        tron_task, expire_task, web_runner = await on_startup(bot)
-        await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(bot)
+        await stop_event.wait()
     finally:
-        await on_shutdown(bot, tron_task, expire_task, web_runner)
+        if not polling_task.done():
+            polling_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await polling_task
+
+        if _webhook_task and not _webhook_task.done():
+            _webhook_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await _webhook_task
+
+        await on_shutdown()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Bot stopped.")

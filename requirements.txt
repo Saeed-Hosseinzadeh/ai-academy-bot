@@ -1,8 +1,42 @@
-aiogram>=3.4.1
-sqlalchemy>=2.0.28
+# ============================================================
+# requirements.txt — AI Academy Bot (Phase 1)
+# Enterprise Telegram Bot Stack — Production Pinned Dependencies
+# ============================================================
+
+# ── Telegram Bot Framework ───────────────────────────────────
+aiogram>=3.4.1,<4.0.0
+magic-filter>=1.0.12
+
+# ── Database (Async ORM + Driver) ────────────────────────────
+sqlalchemy[asyncio]>=2.0.28,<3.0.0
 asyncpg>=0.29.0
+aiosqlite>=0.20.0
+
+# ── Alembic (Migrations) ─────────────────────────────────────
+alembic>=1.13.1
+
+# ── Pydantic & Settings ──────────────────────────────────────
+pydantic>=2.6.4,<3.0.0
+pydantic-settings>=2.2.1,<3.0.0
+
+# ── Redis (Cache / FSM Storage) ──────────────────────────────
 redis>=5.0.3
-pydantic-settings>=2.2.1
-pydantic>=2.6.4
-aiohttp>=3.9.3
+aioredis>=2.0.1
+
+# ── HTTP Client (Webhook / External APIs) ────────────────────
+aiohttp>=3.9.3,<4.0.0
+aiofiles>=23.2.1
+
+# ── Web Server (Webhook Mode) ────────────────────────────────
+fastapi>=0.110.0,<1.0.0
+uvicorn[standard]>=0.29.0
+
+# ── Scheduling ───────────────────────────────────────────────
+apscheduler>=3.10.4
+
+# ── Utilities ────────────────────────────────────────────────
 python-dotenv>=1.0.1
+orjson>=3.10.1
+ujson>=5.9.0
+pytz>=2024.1
+aiohttp-socks

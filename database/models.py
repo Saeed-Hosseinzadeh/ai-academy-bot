@@ -1,236 +1,429 @@
+"""
+database/models.py
+------------------
+SQLAlchemy 2.0 ORM schema for AI Academy Telegram Bot.
+Uses Mapped / mapped_column syntax throughout.
+"""
+
+from __future__ import annotations
+
 import enum
+import secrets
+import string
 from datetime import datetime, timezone
-from decimal import Decimal
-from typing import List, Optional
+from typing import Optional
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
-    Float,
+    Enum as SqlEnum,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
-    UniqueConstraint,
-    text,
+    Text,
+    select,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    mapped_column,
+    relationship,
+)
 
 
-# Base class with common configurations
+# ---------------------------------------------------------------------------
+# Base
+# ---------------------------------------------------------------------------
+
 class Base(DeclarativeBase):
-    """Base class for all SQLAlchemy 2.0 models."""
-
     type_annotation_map = {
-        datetime: DateTime(timezone=True)
+        datetime: DateTime(timezone=True),
     }
 
 
+# ---------------------------------------------------------------------------
+# Mixin
+# ---------------------------------------------------------------------------
+
+class TimestampMixin:
+    """Adds created_at / updated_at audit columns."""
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers — Referral Code Generator
+# ---------------------------------------------------------------------------
+
+_REFERRAL_ALPHABET = string.ascii_uppercase + string.digits
+_REFERRAL_LENGTH = 8
+
+
+def generate_referral_code() -> str:
+    """Generate a short, collision-resistant referral code."""
+    return "".join(secrets.choice(_REFERRAL_ALPHABET) for _ in range(_REFERRAL_LENGTH))
+
+
+async def get_unique_referral_code(session) -> str:
+    """Generate a referral code guaranteed to be unique in the users table."""
+    for _ in range(5):
+        candidate = generate_referral_code()
+        existing = await session.execute(
+            select(User.id).where(User.referral_code == candidate)
+        )
+        if existing.scalar_one_or_none() is None:
+            return candidate
+    return generate_referral_code() + secrets.token_hex(2).upper()
+
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+
 class UserRole(str, enum.Enum):
-    USER = "user"
-    ADMIN = "admin"
+    ADMIN = "ADMIN"
+    USER = "USER"
+    SUPER_ADMIN = "SUPER_ADMIN"
 
 
 class InvoiceStatus(str, enum.Enum):
     PENDING = "pending"
     PAID = "paid"
-    CANCELLED = "cancelled"
     FAILED = "failed"
     EXPIRED = "expired"
+    REFUNDED = "refunded"
 
 
 class PaymentMethod(str, enum.Enum):
-    ZIBAL = "zibal"
-    USDT = "usdt"
+    CRYPTO = "crypto"
+    CARD = "card"
     WALLET = "wallet"
+    USDT = "usdt"
 
 
 class LeadStatus(str, enum.Enum):
-    PENDING_ADMIN = "pending_admin"
-    ANSWERED = "answered"
+    NEW = "NEW"
+    PENDING_ADMIN = "PENDING_ADMIN"
+    IN_PROGRESS = "IN_PROGRESS"
+    DONE = "DONE"
+    REJECTED = "REJECTED"
+    ANSWERED = "ANSWERED"
 
 
-class User(Base):
+class OrderStatus(str, enum.Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    REFUNDED = "refunded"
+
+
+class TicketStatus(str, enum.Enum):
+    OPEN = "open"
+    IN_PROGRESS = "in_progress"
+    RESOLVED = "resolved"
+    CLOSED = "closed"
+
+
+class LicenseStatus(str, enum.Enum):
+    ACTIVE = "active"
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+    SUSPENDED = "suspended"
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+
+class User(TimestampMixin, Base):
     __tablename__ = "users"
-    __table_args__ = (
-        UniqueConstraint("telegram_id", name="uq_users_telegram_id"),
-    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
-    full_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    username: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    role: Mapped[str] = mapped_column(
-        String(20),
-        default=UserRole.USER.value,
-        server_default=UserRole.USER.value,
-        nullable=False
+    telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False, index=True)
+    username: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    full_name: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    phone: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    role: Mapped[UserRole] = mapped_column(
+        SqlEnum(UserRole, name="userrole"), default=UserRole.USER, nullable=False
     )
-    wallet_balance: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0", nullable=False)
-    referral_code: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
-
-    # Self-referential relationship for referrals
-    referred_by: Mapped[Optional[int]] = mapped_column(
-        BigInteger,
-        ForeignKey("users.telegram_id", ondelete="SET NULL"),
-        nullable=True
-    )
-    is_banned: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
-    joined_at: Mapped[datetime] = mapped_column(
-        default=lambda: datetime.now(timezone.utc),
-        server_default=text("TIMEZONE('utc', now())"),
-        nullable=False
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_banned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    wallet_balance: Mapped[float] = mapped_column(
+        Numeric(18, 4), default=0, nullable=False
     )
 
-    # Relationships
-    referrer: Mapped[Optional["User"]] = relationship(
-        "User",
-        back_populates="referrals",
-        foreign_keys=[referred_by],
-        remote_side=[telegram_id]
-    )
-    referrals: Mapped[List["User"]] = relationship(
-        "User",
-        back_populates="referrer",
-        foreign_keys=[referred_by]
+    referral_code: Mapped[str] = mapped_column(
+        String(16), unique=True, nullable=False, index=True, default=generate_referral_code
     )
 
-    invoices: Mapped[List["Invoice"]] = relationship(back_populates="user", cascade="all, delete-orphan")
-    leads: Mapped[List["ConsultationLead"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+    referred_by_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    referred_by: Mapped[Optional["User"]] = relationship(
+        "User", remote_side="User.id", back_populates="referrals", foreign_keys=[referred_by_id]
+    )
+    referrals: Mapped[list["User"]] = relationship(
+        "User", back_populates="referred_by", foreign_keys=[referred_by_id]
+    )
 
-    def __repr__(self) -> str:
-        return f"<User(id={self.id}, telegram_id={self.telegram_id}, full_name='{self.full_name}', role='{self.role}')>"
+    licenses: Mapped[list["License"]] = relationship("License", back_populates="user")
+    invoices: Mapped[list["Invoice"]] = relationship("Invoice", back_populates="user")
+    orders: Mapped[list["Order"]] = relationship("Order", back_populates="user")
+    consultation_leads: Mapped[list["ConsultationLead"]] = relationship(
+        "ConsultationLead", back_populates="user"
+    )
+    tickets: Mapped[list["Ticket"]] = relationship("Ticket", back_populates="user")
 
 
-class Product(Base):
+class Category(TimestampMixin, Base):
+    __tablename__ = "categories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    slug: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    parent_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True
+    )
+
+    parent: Mapped[Optional["Category"]] = relationship(
+        "Category", remote_side="Category.id", back_populates="children"
+    )
+    children: Mapped[list["Category"]] = relationship("Category", back_populates="parent")
+    products: Mapped[list["Product"]] = relationship("Product", back_populates="category")
+
+
+class Product(TimestampMixin, Base):
     __tablename__ = "products"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
-    price_irr: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    price_usdt: Mapped[Decimal] = mapped_column(Numeric(precision=10, scale=2), nullable=False)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
+    title: Mapped[str] = mapped_column(String(256), nullable=False)
+    slug: Mapped[str] = mapped_column(String(256), unique=True, nullable=False, index=True)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Dual currency pricing
+    price_irr: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False, default=0.0)
+    price_usdt: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True, default=0.0)
+
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    meta: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+
+    category_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True
+    )
+
+    # Backwards compatibility property
+    @property
+    def price(self) -> float:
+        return self.price_irr
 
     # Relationships
-    licenses: Mapped[List["License"]] = relationship(back_populates="product", cascade="all, delete-orphan")
-    invoices: Mapped[List["Invoice"]] = relationship(back_populates="product")
+    category: Mapped[Optional["Category"]] = relationship("Category", back_populates="products")
+    licenses: Mapped[list["License"]] = relationship("License", back_populates="product")
+    order_items: Mapped[list["Order"]] = relationship("Order", back_populates="product")
+    invoices: Mapped[list["Invoice"]] = relationship("Invoice", back_populates="product")
 
-    def __repr__(self) -> str:
-        return f"<Product(id={self.id}, name='{self.name}', price_irr={self.price_irr}, price_usdt={self.price_usdt})>"
 
-
-class License(Base):
+class License(TimestampMixin, Base):
     __tablename__ = "licenses"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    product_id: Mapped[int] = mapped_column(Integer, ForeignKey("products.id", ondelete="CASCADE"), nullable=False)
-    license_data: Mapped[str] = mapped_column(String(2000), nullable=False)
-    is_used: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", index=True, nullable=False)
-
-    used_by_telegram_id: Mapped[Optional[int]] = mapped_column(
-        BigInteger,
-        ForeignKey("users.telegram_id", ondelete="SET NULL"),
-        nullable=True
-    )
-    sold_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
-    expires_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
-
-    # Relationships
-    product: Mapped["Product"] = relationship(back_populates="licenses")
-    user: Mapped[Optional["User"]] = relationship(foreign_keys=[used_by_telegram_id])
-
-    def __repr__(self) -> str:
-        return f"<License(id={self.id}, product_id={self.product_id}, is_used={self.is_used})>"
-
-
-class Invoice(Base):
-    __tablename__ = "invoices"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    telegram_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("users.telegram_id", ondelete="CASCADE"),
+    key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    status: Mapped[LicenseStatus] = mapped_column(
+        SqlEnum(LicenseStatus, name="licensestatus"),
+        default=LicenseStatus.ACTIVE,
         nullable=False,
-        index=True
     )
-    product_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey("products.id", ondelete="RESTRICT"),
-        nullable=False
+    expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
-    amount_irr: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    amount_usdt: Mapped[Decimal] = mapped_column(Numeric(precision=16, scale=6), nullable=False)
-
-    payment_method: Mapped[str] = mapped_column(String(20), nullable=False)
-    authority: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)
-    txid: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)
-
-    status: Mapped[str] = mapped_column(
-        String(20),
-        default=InvoiceStatus.PENDING.value,
-        server_default=InvoiceStatus.PENDING.value,
-        nullable=False
+    warning_sent_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
     )
-    created_at: Mapped[datetime] = mapped_column(
-        default=lambda: datetime.now(timezone.utc),
-        server_default=text("TIMEZONE('utc', now())"),
-        nullable=False
+
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
-    paid_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    product_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True
+    )
+    invoice_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True
+    )
 
-    # Relationships
-    user: Mapped["User"] = relationship(back_populates="invoices")
-    product: Mapped["Product"] = relationship(back_populates="invoices")
-
-    def __repr__(self) -> str:
-        return f"<Invoice(id={self.id}, telegram_id={self.telegram_id}, status='{self.status}', method='{self.payment_method}')>"
+    user: Mapped[Optional["User"]] = relationship("User", back_populates="licenses")
+    product: Mapped[Optional["Product"]] = relationship("Product", back_populates="licenses")
+    invoice: Mapped[Optional["Invoice"]] = relationship("Invoice", back_populates="licenses")
+    is_used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
-class DiscountCode(Base):
+class DiscountCode(TimestampMixin, Base):
     __tablename__ = "discount_codes"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    code: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
-    discount_percent: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    discount_amount: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
-    max_usage: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
-    current_usage: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(nullable=False)
+    code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    discount_percent: Mapped[Optional[float]] = mapped_column(Numeric(5, 2), nullable=True)
+    discount_amount: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True)
+    max_usage: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    used_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
-    def __repr__(self) -> str:
-        return f"<DiscountCode(id={self.id}, code='{self.code}', usage='{self.current_usage}/{self.max_usage}')>"
+    invoices: Mapped[list["Invoice"]] = relationship("Invoice", back_populates="discount_code")
 
 
-class ConsultationLead(Base):
-    __tablename__ = "consultation_leads"
+class Invoice(TimestampMixin, Base):
+    __tablename__ = "invoices"
+    __table_args__ = (
+        Index("ix_invoices_status_telegram_id", "status", "telegram_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    telegram_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("users.telegram_id", ondelete="CASCADE"),
-        nullable=False
-    )
-    phone_number: Mapped[str] = mapped_column(String(20), nullable=False)
-    consultation_type: Mapped[str] = mapped_column(String(100), nullable=False)
-    user_answers: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    status: Mapped[str] = mapped_column(
-        String(20),
-        default=LeadStatus.PENDING_ADMIN.value,
-        server_default=LeadStatus.PENDING_ADMIN.value,
-        nullable=False
+    # Base amount
+    amount: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False)
+
+    # Currency-specific amounts
+    amount_irr: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True)
+    amount_usdt: Mapped[Optional[float]] = mapped_column(Numeric(18, 4), nullable=True)
+
+    status: Mapped[InvoiceStatus] = mapped_column(
+        SqlEnum(InvoiceStatus, native_enum=False),
+        default=InvoiceStatus.PENDING,
+        nullable=False,
     )
-    created_at: Mapped[datetime] = mapped_column(
-        default=lambda: datetime.now(timezone.utc),
-        server_default=text("TIMEZONE('utc', now())"),
-        nullable=False
+    payment_method: Mapped[Optional[PaymentMethod]] = mapped_column(
+        SqlEnum(PaymentMethod, native_enum=False),
+        nullable=True
+    )
+    tx_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    # Foreign Keys
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    discount_code_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("discount_codes.id", ondelete="SET NULL"), nullable=True
+    )
+    product_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("products.id", ondelete="RESTRICT"), nullable=False
     )
 
     # Relationships
-    user: Mapped["User"] = relationship(back_populates="leads")
+    user: Mapped[Optional["User"]] = relationship("User", back_populates="invoices")
+    discount_code: Mapped[Optional["DiscountCode"]] = relationship(
+        "DiscountCode", back_populates="invoices"
+    )
+    product: Mapped["Product"] = relationship("Product", back_populates="invoices")
+    licenses: Mapped[list["License"]] = relationship("License", back_populates="invoice")
+    orders: Mapped[list["Order"]] = relationship("Order", back_populates="invoice")
 
-    def __repr__(self) -> str:
-        return f"<ConsultationLead(id={self.id}, telegram_id={self.telegram_id}, status='{self.status}')>"
+
+class Order(TimestampMixin, Base):
+    __tablename__ = "orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    status: Mapped[OrderStatus] = mapped_column(
+        SqlEnum(OrderStatus, name="orderstatus"),
+        default=OrderStatus.PENDING,
+        nullable=False,
+    )
+    quantity: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    unit_price: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False)
+    total_price: Mapped[float] = mapped_column(Numeric(18, 4), nullable=False)
+
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    product_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True
+    )
+    invoice_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True
+    )
+
+    user: Mapped[Optional["User"]] = relationship("User", back_populates="orders")
+    product: Mapped[Optional["Product"]] = relationship("Product", back_populates="order_items")
+    invoice: Mapped[Optional["Invoice"]] = relationship("Invoice", back_populates="orders")
+
+
+class ConsultationLead(TimestampMixin, Base):
+    __tablename__ = "consultation_leads"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    full_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    phone: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    topic: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[LeadStatus] = mapped_column(
+        SqlEnum(LeadStatus, name="leadstatus"),
+        default=LeadStatus.NEW,
+        nullable=False,
+    )
+
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    user: Mapped[Optional["User"]] = relationship("User", back_populates="consultation_leads")
+
+
+class Ticket(TimestampMixin, Base):
+    __tablename__ = "tickets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    subject: Mapped[str] = mapped_column(String(256), nullable=False)
+    status: Mapped[TicketStatus] = mapped_column(
+        SqlEnum(TicketStatus, name="ticketstatus"),
+        default=TicketStatus.OPEN,
+        nullable=False,
+        index=True,
+    )
+    priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    user: Mapped[Optional["User"]] = relationship("User", back_populates="tickets")
+    replies: Mapped[list["TicketReply"]] = relationship(
+        "TicketReply", back_populates="ticket", cascade="all, delete-orphan"
+    )
+
+
+class TicketReply(TimestampMixin, Base):
+    __tablename__ = "ticket_replies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    is_staff: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    ticket_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    author_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="replies")
+    author: Mapped[Optional["User"]] = relationship("User")
