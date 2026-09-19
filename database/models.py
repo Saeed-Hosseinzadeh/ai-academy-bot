@@ -11,6 +11,7 @@ import enum
 import secrets
 import string
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import (
@@ -24,6 +25,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    func,
     select,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -33,7 +35,6 @@ from sqlalchemy.orm import (
     mapped_column,
     relationship,
 )
-from decimal import Decimal
 
 # ---------------------------------------------------------------------------
 # Base
@@ -50,17 +51,17 @@ class Base(DeclarativeBase):
 # ---------------------------------------------------------------------------
 
 class TimestampMixin:
-    """Adds created_at / updated_at audit columns."""
+    """Adds created_at / updated_at audit columns using DB server defaults."""
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
-        onupdate=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        onupdate=func.now(),
         nullable=False,
     )
 
@@ -194,6 +195,9 @@ class User(TimestampMixin, Base):
         "ConsultationLead", back_populates="user"
     )
     tickets: Mapped[list["Ticket"]] = relationship("Ticket", back_populates="user")
+    withdrawals: Mapped[list["WithdrawalRequest"]] = relationship(
+        "WithdrawalRequest", back_populates="user"
+    )
 
 
 class Category(TimestampMixin, Base):
@@ -223,7 +227,7 @@ class Product(TimestampMixin, Base):
     slug: Mapped[str] = mapped_column(String(256), unique=True, nullable=False, index=True)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
-    # Dual currency pricing - تغییر به Decimal
+    # Dual currency pricing - Decimal
     price_irr: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal("0.0000"))
     price_usdt: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True, default=Decimal("0.0000"))
 
@@ -234,7 +238,7 @@ class Product(TimestampMixin, Base):
         Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True
     )
 
-    # Backwards compatibility property - تغییر تایپ خروجی به Decimal
+    # Backwards compatibility property
     @property
     def price(self) -> Decimal:
         return self.price_irr
@@ -285,7 +289,6 @@ class DiscountCode(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
 
-    # تغییر فیلدهای درصد و مبلغ تخفیف به Decimal
     discount_percent: Mapped[Optional[Decimal]] = mapped_column(Numeric(5, 2), nullable=True)
     discount_amount: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True)
 
@@ -308,20 +311,20 @@ class Invoice(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # Base amount - تغییر به Decimal
+    # Base amount
     amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
 
-    # Currency-specific amounts - تغییر به Decimal
+    # Currency-specific amounts
     amount_irr: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True)
     amount_usdt: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True)
 
     status: Mapped[InvoiceStatus] = mapped_column(
-        SqlEnum(InvoiceStatus, native_enum=False),
+        SqlEnum(InvoiceStatus, name="invoicestatus"),
         default=InvoiceStatus.PENDING,
         nullable=False,
     )
     payment_method: Mapped[Optional[PaymentMethod]] = mapped_column(
-        SqlEnum(PaymentMethod, native_enum=False),
+        SqlEnum(PaymentMethod, name="paymentmethod"),
         nullable=True
     )
     tx_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
@@ -361,7 +364,6 @@ class Order(TimestampMixin, Base):
     )
     quantity: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
-    # تغییر قیمت واحد و قیمت کل به Decimal
     unit_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     total_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
 
@@ -464,4 +466,4 @@ class WithdrawalRequest(TimestampMixin, Base):
     user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
-    user: Mapped["User"] = relationship("User")
+    user: Mapped["User"] = relationship("User", back_populates="withdrawals")

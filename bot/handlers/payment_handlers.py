@@ -29,7 +29,11 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.keyboards.reply import get_main_menu
-from bot.keyboards.payment_kb import get_zibal_link_kb
+from bot.keyboards.payment_kb import (
+    get_payment_method_kb,
+    get_confirm_payment_kb,
+    get_zibal_link_kb,
+)
 from core.config import settings
 from database.models import (
     DiscountCode,
@@ -71,7 +75,7 @@ async def handle_buy_account(
     for prod in products:
         buttons.append([
             InlineKeyboardButton(
-                text=f"{prod.title} — {int(prod.price):,} تومان",
+                text=f"{prod.title} — {int(prod.price_irr):,} تومان",
                 callback_data=f"select_product:{prod.id}"
             )
         ])
@@ -111,6 +115,7 @@ async def handle_select_product(
     await state.clear()
 
     await state.update_data(
+        product_id=product.id,
         final_price_irr=str(product.price_irr),
         final_price_usdt=str(product.price_usdt or 0),
     )
@@ -118,14 +123,14 @@ async def handle_select_product(
     text = (
         f"📦 <b>{product.title}</b>\n\n"
         f"📝 <b>توضیحات:</b>\n{product.description or 'توضیحاتی ثبت نشده است.'}\n\n"
-        f"💰 <b>قیمت:</b> {int(product.price):,} تومان\n\n"
+        f"💰 <b>قیمت:</b> {int(product.price_irr):,} تومان\n\n"
         f"لطفاً روش پرداخت یا اعمال کد تخفیف را انتخاب کنید:"
     )
 
     await callback.message.edit_text(
         text,
         parse_mode="HTML",
-        reply_markup=_get_payment_gateways_kb(product.id),
+        reply_markup=get_payment_method_kb(product.id),
     )
     await callback.answer()
 
@@ -148,69 +153,6 @@ USDT_TRC20_ADDRESS = getattr(settings, "TRON_WALLET_ADDRESS", "YOUR_USDT_TRC20_W
 
 
 # ---------------------------------------------------------------------------
-# Keyboard builders
-# ---------------------------------------------------------------------------
-
-def _get_payment_gateways_kb(product_id: int) -> InlineKeyboardMarkup:
-    """Three payment options shown right after a product is selected / a
-    discount code is applied."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="💳 پرداخت آنلاین (درگاه زیبال)",
-                    callback_data=f"pay_zibal:{product_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🪙 پرداخت با تتر (TRC-20)",
-                    callback_data=f"pay_usdt:{product_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="👛 پرداخت از کیف پول",
-                    callback_data=f"pay_wallet:{product_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🎟 اعمال کد تخفیف",
-                    callback_data=f"apply_discount:{product_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="❌ انصراف",
-                    callback_data="cancel_payment",
-                )
-            ],
-        ]
-    )
-
-
-def _get_confirm_payment_kb(invoice_id: int, method: str) -> InlineKeyboardMarkup:
-    """Confirmation / cancellation keyboard shown to the buyer."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="✅ پرداخت کردم",
-                    callback_data=f"confirm_payment:{invoice_id}:{method}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="❌ انصراف از پرداخت",
-                    callback_data=f"cancel_invoice:{invoice_id}",
-                )
-            ],
-        ]
-    )
-
-
-# ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
 
@@ -230,13 +172,13 @@ async def _resolve_product(product_id: int, session: AsyncSession) -> Product | 
 
 
 async def _get_fsm_prices(
-    state: FSMContext,
-    product: Product,
+        state: FSMContext,
+        product: Product,
 ) -> tuple[Decimal, Decimal]:
     data = await state.get_data()
 
-    irr_raw = data.get("final_price_irr_dec") or data.get("final_price_irr")
-    usdt_raw = data.get("final_price_usdt_dec") or data.get("final_price_usdt")
+    irr_raw = data.get("final_price_irr")
+    usdt_raw = data.get("final_price_usdt")
 
     price_irr = (
         Decimal(str(irr_raw)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
@@ -257,9 +199,7 @@ async def _consume_discount_atomic(
         discount_id: int,
         session: AsyncSession,
 ) -> bool:
-    """
-    Atomically increment the usage counter on the discount code.
-    """
+    """Atomically increment the usage counter on the discount code."""
     lock_stmt = (
         select(DiscountCode)
         .where(DiscountCode.id == discount_id)
@@ -305,10 +245,7 @@ async def _create_pending_invoice(
         amount_irr: Decimal | None = None,
         amount_usdt: Decimal | None = None,
 ) -> Invoice:
-    """
-    Persist a PENDING Invoice and a corresponding PENDING Order in the same transaction.
-    Automatically routes the base `amount` to `amount_irr` or `amount_usdt` based on the payment method.
-    """
+    """Persist a PENDING Invoice and Order in the same transaction."""
     if not product or not product.id:
         raise ValueError("Critical Error: Product ID is missing. Cannot create invoice.")
 
@@ -392,7 +329,7 @@ async def handle_pay_zibal(
             await callback.message.edit_text(
                 "❌ ظرفیت کد تخفیف در این لحظه تکمیل شده است.\n"
                 "لطفاً بدون کد تخفیف ادامه دهید یا کد دیگری وارد کنید.",
-                reply_markup=_get_payment_gateways_kb(callback_product_id),
+                reply_markup=get_payment_method_kb(callback_product_id),
             )
             await callback.answer()
             return
@@ -414,7 +351,6 @@ async def handle_pay_zibal(
         await callback.answer("❌ خطای سیستمی در ایجاد فاکتور. به پشتیبانی اطلاع دهید.", show_alert=True)
         return
 
-    # Zibal requires amounts in Rial. Assuming price_irr is in Toman.
     amount_rial = int(price_irr) * 10
 
     success, url_or_msg = await create_zibal_payment(
@@ -496,7 +432,7 @@ async def handle_pay_usdt(
             await callback.message.edit_text(
                 "❌ ظرفیت کد تخفیف در این لحظه تکمیل شده است.\n"
                 "لطفاً بدون کد تخفیف ادامه دهید.",
-                reply_markup=_get_payment_gateways_kb(callback_product_id),
+                reply_markup=get_payment_method_kb(callback_product_id),
             )
             await callback.answer()
             return
@@ -536,7 +472,7 @@ async def handle_pay_usdt(
     )
     await callback.message.edit_text(
         text,
-        reply_markup=_get_confirm_payment_kb(invoice.id, "usdt"),
+        reply_markup=get_confirm_payment_kb(invoice.id, "usdt"),
         parse_mode="HTML",
     )
     await callback.answer()
@@ -563,14 +499,12 @@ async def handle_pay_wallet(
         await callback.answer("❌ شناسه محصول نامعتبر است", show_alert=True)
         return
 
-    # ... بخش بررسی محصول و FSM ...
     product = await _resolve_product(callback_product_id, session)
     if not product:
         await callback.answer("❌ محصول یافت نشد یا غیرفعال است", show_alert=True)
         await state.clear()
         return
 
-    # ✅ قفل کردن سطر کاربر در دیتابیس با with_for_update
     stmt = (
         select(User)
         .where(User.telegram_id == callback.from_user.id)
@@ -585,7 +519,6 @@ async def handle_pay_wallet(
     price_irr, _ = await _get_fsm_prices(state, product)
     wallet_balance = Decimal(str(user.wallet_balance)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
-
     if wallet_balance < price_irr:
         shortage = price_irr - wallet_balance
         await callback.message.edit_text(
@@ -594,7 +527,7 @@ async def handle_pay_wallet(
             f"مبلغ مورد نیاز: <b>{int(price_irr):,} تومان</b>\n"
             f"کسری: <b>{int(shortage):,} تومان</b>\n\n"
             f"لطفاً روش پرداخت دیگری انتخاب کنید:",
-            reply_markup=_get_payment_gateways_kb(callback_product_id),
+            reply_markup=get_payment_method_kb(callback_product_id),
             parse_mode="HTML",
         )
         await callback.answer()
@@ -608,7 +541,7 @@ async def handle_pay_wallet(
         if not consumed:
             await callback.message.edit_text(
                 "❌ ظرفیت کد تخفیف تکمیل شده است.",
-                reply_markup=_get_payment_gateways_kb(callback_product_id),
+                reply_markup=get_payment_method_kb(callback_product_id),
             )
             await callback.answer()
             return
@@ -665,11 +598,7 @@ async def receive_usdt_txhash(
         state: FSMContext,
         session: AsyncSession,
 ) -> None:
-    """
-    User sends the USDT transaction hash.
-    The invoice stays PENDING; a background verifier (TronGrid) or admin
-    will validate and flip the status to PAID.
-    """
+    """User sends the USDT transaction hash."""
     if not message.from_user:
         return
 
@@ -718,29 +647,17 @@ async def receive_usdt_txhash(
         reply_markup=get_main_menu(),
     )
 
-    logger.info(
-        "USDT tx submitted: invoice=%s user=%s tx=%s",
-        invoice.id,
-        message.from_user.id,
-        clean_hash,
-    )
-
 
 # ---------------------------------------------------------------------------
-# Confirm payment callback (manual "I paid" tap)
+# Confirm payment callback
 # ---------------------------------------------------------------------------
 
 @router.callback_query(F.data.startswith("confirm_payment:"))
 async def handle_confirm_payment_tap(
         callback: CallbackQuery,
         state: FSMContext,
-        session: AsyncSession,
 ) -> None:
-    """
-    The user tapped "I paid" on the payment instructions message.
-    This is a UX prompt to submit their receipt/TxID; the invoice is not
-    marked PAID here – that happens after admin/automated verification.
-    """
+    """The user tapped 'I paid' on the payment instructions message."""
     if not callback.message:
         await callback.answer()
         return
@@ -754,13 +671,9 @@ async def handle_confirm_payment_tap(
 
     if method == "usdt":
         prompt = "📋 لطفاً <b>هش تراکنش (TxID)</b> را از کیف پول خود کپی و ارسال کنید:"
-        next_state = PaymentState.awaiting_usdt_tx
-    else:
-        await callback.answer()
-        return
+        await state.set_state(PaymentState.awaiting_usdt_tx)
+        await callback.message.answer(prompt, parse_mode="HTML")
 
-    await state.set_state(next_state)
-    await callback.message.answer(prompt, parse_mode="HTML")
     await callback.answer()
 
 
@@ -774,11 +687,7 @@ async def handle_cancel_invoice(
         state: FSMContext,
         session: AsyncSession,
 ) -> None:
-    """
-    User cancelled an in-progress payment.
-    Marks the PENDING invoice as FAILED and rolls back the discount counter
-    if one was consumed, so the slot is returned.
-    """
+    """User cancelled an in-progress payment."""
     if not callback.message or not callback.from_user:
         await callback.answer()
         return
@@ -804,8 +713,6 @@ async def handle_cancel_invoice(
             await session.commit()
 
     await state.clear()
-
-    # Fixed ValidationError: edit_text cannot take a ReplyKeyboardMarkup
     await callback.message.edit_text("❌ فرآیند پرداخت لغو شد.")
     await callback.message.answer(
         "هر زمان آماده بودید می‌توانید مجدداً اقدام به خرید کنید.",
@@ -815,7 +722,7 @@ async def handle_cancel_invoice(
 
 
 # ---------------------------------------------------------------------------
-# Global payment cancellation (no active invoice)
+# Global payment cancellation
 # ---------------------------------------------------------------------------
 
 @router.callback_query(F.data == "cancel_payment")
@@ -827,7 +734,6 @@ async def handle_cancel_payment(
     await state.clear()
 
     if callback.message:
-        # Fixed ValidationError: edit_text cannot take a ReplyKeyboardMarkup
         await callback.message.edit_text("❌ فرآیند پرداخت لغو شد.")
         await callback.message.answer(
             "هر زمان آماده بودید می‌توانید مجدداً اقدام به خرید کنید.",

@@ -18,10 +18,11 @@ class AdminBroadcastSG(StatesGroup):
 
 
 class AdminProductSG(StatesGroup):
-    """Admin product catalog state group."""
+    """Admin product catalog state group with dual-currency support."""
     entering_title = State()
     selecting_category = State()
-    entering_price = State()
+    entering_price_irr = State()
+    entering_price_usdt = State()
     entering_description = State()
     uploading_license_keys = State()
     confirming_product = State()
@@ -47,11 +48,13 @@ class AdminUserManageSG(StatesGroup):
 
 
 class AddLicenseSG(StatesGroup):
+    """Bulk license key upload state group."""
     licenses_text = State()
     confirming = State()
 
 
 class AddProductSG(StatesGroup):
+    """Standalone product creation state group."""
     title = State()
     description = State()
     price_irr = State()
@@ -59,6 +62,7 @@ class AddProductSG(StatesGroup):
 
 
 class EditProductSG(StatesGroup):
+    """Product editing state group."""
     title = State()
     description = State()
     price_irr = State()
@@ -66,5 +70,6 @@ class EditProductSG(StatesGroup):
 
 
 class BroadcastSG(StatesGroup):
+    """General broadcast state group."""
     message = State()
     confirm = State()

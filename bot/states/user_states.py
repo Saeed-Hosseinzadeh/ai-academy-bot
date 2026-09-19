@@ -2,14 +2,7 @@
 # bot/states/user_states.py
 # ---------------------------------------------------------------------------
 # FSM state groups for end-user flows: purchasing, lead/consultation forms,
-# support tickets, and affiliate withdrawal requests.
-#
-# NOTE: This replaces the legacy `PaymentState` / `ConsultationForm`
-# groups found in earlier iterations with the fuller, phase-2 flows
-# (Purchase, LeadForm, Ticket, Withdrawal) required by the current spec.
-# If any handler still imports the old names, update those imports to the
-# equivalent states below (e.g. `PaymentState.selecting_gateway` ->
-# `PurchaseSG.selecting_payment_method`).
+# support tickets, wallet operations, and affiliate withdrawal requests.
 # ===========================================================================
 
 from __future__ import annotations
@@ -22,12 +15,25 @@ class PurchaseSG(StatesGroup):
 
     selecting_category = State()
     selecting_product = State()
-    selecting_payment_method = State()  # Zibal (IRT) or TRC20 (USDT)
+    selecting_payment_method = State()  # Zibal (IRT), TRC20 (USDT), or Wallet
     entering_discount_code = State()
     awaiting_zibal_redirect = State()  # user sent to Zibal gateway, awaiting callback
     awaiting_trc20_txid = State()  # user must submit the on-chain transaction hash
+    awaiting_usdt_tx = State()  # alias state for USDT TxID submission
     uploading_receipt = State()  # manual/offline payment proof upload
     confirming_order = State()
+
+
+# Legacy & Handler compatibility alias
+PaymentState = PurchaseSG
+
+
+class WalletSG(StatesGroup):
+    """Wallet deposit / top-up flow."""
+
+    entering_deposit_amount = State()
+    selecting_deposit_method = State()
+    awaiting_deposit_payment = State()
 
 
 class LeadFormSG(StatesGroup):

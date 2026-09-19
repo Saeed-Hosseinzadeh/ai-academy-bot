@@ -27,7 +27,10 @@ from bot.handlers.user_handlers import router as user_router
 
 # ── Admin routers ──────────────────────────────────────────────────────────
 from bot.handlers.admin_handlers import router as admin_router
-from bot.handlers.admin_broadcast import broadcast_router
+from bot.handlers.admin_broadcast import broadcast_router, resume_unfinished_broadcasts
+# نکته: اگر تابع فوق در فایل دیگری قرار دارد، خط بالا را مطابق نام فایل تغییر دهید (مثلاً):
+# from bot.handlers.admin_handlers_3 import resume_unfinished_broadcasts
+
 from bot.handlers.admin_user_manage import router as user_manage_router
 
 # ── Middlewares ────────────────────────────────────────────────────────────
@@ -84,6 +87,13 @@ async def on_startup() -> None:
 
     await init_db()
     logger.info("Database initialized.")
+
+    # ادامه برودکست‌های نیمه‌کاره هنگام استارت ربات
+    try:
+        await resume_unfinished_broadcasts(bot, async_session_factory)
+        logger.info("Resumed unfinished broadcasts successfully.")
+    except Exception as e:
+        logger.error("Failed to resume unfinished broadcasts: %s", e)
 
     _tron_task = asyncio.create_task(
         run_tron_worker(session_factory=async_session_factory),

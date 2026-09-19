@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import List
 
 from aiogram.types import InlineKeyboardMarkup
@@ -44,17 +45,15 @@ def get_products_kb(products: List[Product], category_id: int) -> InlineKeyboard
     """لیست محصولات یک دسته‌بندی + دکمه بازگشت به دسته‌بندی‌ها."""
     builder = InlineKeyboardBuilder()
     for product in products:
-        # price is stored as Numeric; convert safely
         try:
-            from decimal import Decimal
-            price_decimal = Decimal(str(product.price))
+            price_decimal = Decimal(str(product.price_irr))
             price_display = f"{price_decimal:,.0f}"
         except Exception:
-            price_display = str(product.price)
+            price_display = str(product.price_irr)
 
         builder.button(
             text=f"🛒 {product.title} — {price_display} تومان",
-            callback_data=f"product:{product.id}",
+            callback_data=f"select_product:{product.id}",
         )
     builder.adjust(1)
     builder.button(
@@ -74,7 +73,7 @@ def get_product_detail_kb(product_id: int, category_id: int) -> InlineKeyboardMa
     builder = InlineKeyboardBuilder()
     builder.button(
         text="💳 خرید این محصول",
-        callback_data=f"purchase:{product_id}",
+        callback_data=f"select_product:{product_id}",
     )
     builder.button(
         text="🔙 بازگشت به محصولات",
@@ -89,7 +88,7 @@ def get_product_detail_kb(product_id: int, category_id: int) -> InlineKeyboardMa
 # ---------------------------------------------------------------------------
 
 def get_payment_method_kb(product_id: int) -> InlineKeyboardMarkup:
-    """انتخاب روش پرداخت: ریالی (زیبال) / کریپتو (TRC20) / کد تخفیف / انصراف."""
+    """انتخاب روش پرداخت: ریالی (زیبال) / کریپتو (TRC20) / کیف پول / کد تخفیف / انصراف."""
     builder = InlineKeyboardBuilder()
     builder.button(
         text="💳 پرداخت آنلاین (درگاه زیبال)",
@@ -114,73 +113,25 @@ def get_payment_method_kb(product_id: int) -> InlineKeyboardMarkup:
     builder.adjust(1)
     return builder.as_markup()
 
+
 # ---------------------------------------------------------------------------
-# Discount code keyboards
+# Confirmation & Cancellation Keyboards
 # ---------------------------------------------------------------------------
 
-def get_discount_input_kb(product_id: int) -> InlineKeyboardMarkup:
-    """کیبورد ورود کد تخفیف: فقط دکمه لغو (متن توسط کاربر ارسال می‌شود)."""
+def get_confirm_payment_kb(invoice_id: int, method: str) -> InlineKeyboardMarkup:
+    """کیبورد تأیید ارسال تراکنش / انصراف از پرداخت."""
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="❌ لغو",
-        callback_data=f"discount:cancel:{product_id}",
-    )
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-def get_discount_applied_kb(product_id: int) -> InlineKeyboardMarkup:
-    """پس از اعمال موفق کد تخفیف: ادامه به انتخاب روش پرداخت یا انصراف."""
-    builder = InlineKeyboardBuilder()
-    builder.button(
-        text="✅ ادامه و انتخاب روش پرداخت",
-        callback_data=f"purchase:{product_id}",
-    )
-    builder.button(
-        text="❌ انصراف",
-        callback_data="purchase:cancel",
-    )
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-# ---------------------------------------------------------------------------
-# TRC20 / crypto payment keyboard
-# ---------------------------------------------------------------------------
-
-def get_trc20_payment_kb(invoice_id: int) -> InlineKeyboardMarkup:
-    """صفحه پرداخت TRC20: بررسی / تأیید پرداخت و انصراف."""
-    builder = InlineKeyboardBuilder()
-    builder.button(
-        text="🔄 بررسی وضعیت پرداخت",
-        callback_data=f"trc20:verify:{invoice_id}",
+        text="✅ پرداخت کردم / ارسال TxID",
+        callback_data=f"confirm_payment:{invoice_id}:{method}",
     )
     builder.button(
         text="❌ انصراف از پرداخت",
-        callback_data="purchase:cancel",
+        callback_data=f"cancel_invoice:{invoice_id}",
     )
     builder.adjust(1)
     return builder.as_markup()
 
-
-# ---------------------------------------------------------------------------
-# Generic cancel-only keyboard (used while awaiting free-text input)
-# ---------------------------------------------------------------------------
-
-def get_cancel_kb() -> InlineKeyboardMarkup:
-    """کیبورد تک‌دکمه لغو — برای حالت‌هایی که کاربر باید متن ارسال کند."""
-    builder = InlineKeyboardBuilder()
-    builder.button(
-        text="❌ لغو",
-        callback_data="purchase:cancel",
-    )
-    builder.adjust(1)
-    return builder.as_markup()
-
-
-# ---------------------------------------------------------------------------
-# Zibal payment link keyboard
-# ---------------------------------------------------------------------------
 
 def get_zibal_link_kb(pay_url: str, invoice_id: int) -> InlineKeyboardMarkup:
     """لینک درگاه زیبال به‌صورت دکمه URL + دکمه لغو."""
@@ -192,6 +143,17 @@ def get_zibal_link_kb(pay_url: str, invoice_id: int) -> InlineKeyboardMarkup:
     builder.button(
         text="❌ انصراف از پرداخت",
         callback_data=f"cancel_invoice:{invoice_id}",
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_cancel_kb() -> InlineKeyboardMarkup:
+    """کیبورد تک‌دکمه لغو عمومی."""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="❌ لغو",
+        callback_data="cancel_payment",
     )
     builder.adjust(1)
     return builder.as_markup()
