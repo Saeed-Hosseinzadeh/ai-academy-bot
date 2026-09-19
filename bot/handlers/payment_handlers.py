@@ -111,8 +111,8 @@ async def handle_select_product(
     await state.clear()
 
     await state.update_data(
-        final_price_irr=str(product.price),
-        final_price_usdt=str(product.price),
+        final_price_irr=str(product.price_irr),
+        final_price_usdt=str(product.price_usdt or 0),
     )
 
     text = (
@@ -600,6 +600,7 @@ async def handle_pay_wallet(
         await callback.answer()
         return
 
+    data = await state.get_data()
     discount_id: int | None = data.get("applied_discount_id")
 
     if discount_id:

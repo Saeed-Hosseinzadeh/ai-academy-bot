@@ -23,13 +23,14 @@ from bot.keyboards.reply import get_main_menu_keyboard
 from bot.states.user_states import WithdrawalSG
 from bot.middlewares.join_lock import CHECK_JOIN_CALLBACK
 from core.config import settings
-from database.models import User, UserRole, Order, OrderStatus, get_unique_referral_code
+from database.models import User, UserRole, Order, OrderStatus, get_unique_referral_code, WithdrawalRequest, WithdrawalStatus
 
 logger = logging.getLogger(__name__)
 
 router = Router()
 
-MIN_WITHDRAWAL_AMOUNT = Decimal("0.0001")
+# حداقل مبلغ برداشت: ۱,۰۰۰,۰۰۰ تومان
+MIN_WITHDRAWAL_AMOUNT = Decimal("1000000")
 
 
 # ===========================================================================
@@ -88,7 +89,9 @@ async def cmd_start(
                 (User.telegram_id == int(referrer_arg)) | (User.referral_code == referrer_arg)
             )
         else:
-            referrer_query = select(User.id).where(User.referral_code == referrer_arg)
+            referrer_query = select(User.id).where(
+                (User.referral_code == referrer_arg) | (User.referral_code == f"ref_{referrer_arg}")
+            )
 
         referrer_result = await session.execute(referrer_query)
         referrer_id = referrer_result.scalar_one_or_none()
@@ -203,8 +206,8 @@ async def wallet_menu(
     text = (
         "💼 <b>حساب کاربری / زیرمجموعه‌گیری</b>\n\n"
         f"👤 شناسه کاربری: <code>{user.telegram_id}</code>\n"
-        f"💰 موجودی کیف پول: {user.wallet_balance} واحد\n"
-        f"🛍 تعداد خریدهای موفق: {total_purchases}\n\n"
+        f"💰 موجودی کیف پول: <b>{int(user.wallet_balance):,} تومان</b>\n"
+        f"🛍 تعداد خریدهای موفق: <b>{total_purchases}</b>\n\n"
         f"🎁 لینک دعوت اختصاصی شما:\n<code>{referral_link}</code>\n\n"
         "یکی از گزینه‌های زیر را انتخاب کنید:"
     )
@@ -241,7 +244,6 @@ async def wallet_stats(
         callback: CallbackQuery,
         session: AsyncSession,
 ) -> None:
-    # ۱. دریافت کاربر جاری
     user_stmt = select(User).where(User.telegram_id == callback.from_user.id)
     user = (await session.execute(user_stmt)).scalar_one_or_none()
 
@@ -249,16 +251,28 @@ async def wallet_stats(
         await callback.answer("حساب شما یافت نشد.", show_alert=True)
         return
 
-    # ۲. محاسبه مستقیم تعداد زیرمجموعه‌ها در دیتابیس (بدون selectinload)
-    count_stmt = select(func.count(User.id)).where(User.referred_by_id == user.id)
-    referral_count = (await session.execute(count_stmt)).scalar_one_or_none() or 0
+    # آمار سطح ۱ (دعوت‌شدگان مستقیم)
+    l1_stmt = select(func.count(User.id)).where(User.referred_by_id == user.id)
+    l1_count = (await session.execute(l1_stmt)).scalar_one_or_none() or 0
+
+    # آمار سطح ۲ (دعوت‌شدگان غیرمستقیم)
+    l2_stmt = select(func.count(User.id)).where(
+        User.referred_by_id.in_(
+            select(User.id).where(User.referred_by_id == user.id)
+        )
+    )
+    l2_count = (await session.execute(l2_stmt)).scalar_one_or_none() or 0
+
+    total_referrals = l1_count + l2_count
 
     await callback.answer()
     await callback.message.answer(
-        "⚡ <b>آمار زیرمجموعه‌ها</b>\n\n"
-        f"👥 تعداد دعوت‌شدگان: {referral_count} نفر\n"
-        f"💳 موجودی فعلی کیف پول شما: {user.wallet_balance} واحد\n\n"
-        "<i>(کمیسیون خریدهای زیرمجموعه به صورت خودکار به کیف پول شما اضافه می‌شود)</i>",
+        "⚡ <b>آمار و جزئیات زیرمجموعه‌ها</b>\n\n"
+        f"🥇 زیرمجموعه سطح اول (۱۵٪ پورسانت): <b>{l1_count} نفر</b>\n"
+        f"🥈 زیرمجموعه سطح دوم (۵٪ پورسانت): <b>{l2_count} نفر</b>\n"
+        f"👥 مجموع کل زیرمجموعه‌ها: <b>{total_referrals} نفر</b>\n\n"
+        f"💳 موجودی فعلی کیف پول: <b>{int(user.wallet_balance):,} تومان</b>\n\n"
+        "<i>(پورسانت خریدهای زیرمجموعه‌ها به صورت خودکار به کیف پول شما واریز می‌شود)</i>",
         parse_mode="HTML",
         reply_markup=wallet_keyboard(),
     )
@@ -285,16 +299,20 @@ async def wallet_withdraw_start(
         return
 
     if user.wallet_balance < MIN_WITHDRAWAL_AMOUNT:
-        await callback.answer(f"موجودی شما کمتر از حداقل برداشت ({MIN_WITHDRAWAL_AMOUNT}) است.", show_alert=True)
+        await callback.answer(
+            f"موجودی شما کمتر از حداقل برداشت ({int(MIN_WITHDRAWAL_AMOUNT):,} تومان) است.",
+            show_alert=True,
+        )
         return
 
     await state.set_state(WithdrawalSG.entering_amount)
     await callback.answer()
     await callback.message.answer(
-        "📤 درخواست برداشت درآمد\n\n"
-        f"موجودی فعلی شما: {user.wallet_balance} واحد\n\n"
-        f"لطفاً مبلغ موردنظر برای برداشت را وارد کنید "
-        f"(حداقل {MIN_WITHDRAWAL_AMOUNT} واحد):",
+        "📤 <b>درخواست برداشت درآمد</b>\n\n"
+        f"💰 موجودی فعلی شما: <b>{int(user.wallet_balance):,} تومان</b>\n\n"
+        f"لطفاً مبلغ موردنظر برای برداشت را به <b>تومان</b> وارد کنید "
+        f"(حداقل <b>{int(MIN_WITHDRAWAL_AMOUNT):,} تومان</b>):",
+        parse_mode="HTML",
         reply_markup=get_cancel_inline_keyboard(),
     )
 
@@ -306,21 +324,30 @@ async def withdrawal_amount_received(
         state: FSMContext,
         user: User | None = None,
 ) -> None:
+    if user is None:
+        result = await session.execute(
+            select(User).where(User.telegram_id == message.from_user.id)
+        )
+        user = result.scalar_one_or_none()
+        if user is None:
+            await message.answer("حساب شما یافت نشد. لطفاً /start بزنید.")
+            return
+
     raw = message.text.strip().replace(",", "").replace("،", "")
     try:
         amount = Decimal(raw)
     except Exception:
-        await message.answer("مقدار واردشده معتبر نیست. لطفاً یک عدد وارد کنید:")
+        await message.answer("مقدار واردشده معتبر نیست. لطفاً یک عدد به تومان وارد کنید:")
         return
 
     if amount <= 0 or amount < MIN_WITHDRAWAL_AMOUNT:
         await message.answer(
-            f"مبلغ برداشت باید حداقل {MIN_WITHDRAWAL_AMOUNT} واحد باشد."
+            f"مبلغ برداشت باید حداقل {int(MIN_WITHDRAWAL_AMOUNT):,} تومان باشد."
         )
         return
 
     if user.wallet_balance < amount:
-        await message.answer("موجودی شما برای این مبلغ کافی نیست.")
+        await message.answer("موجودی کیف پول شما برای این مبلغ کافی نیست.")
         return
 
     await state.update_data(withdrawal_amount=str(amount))
@@ -369,12 +396,12 @@ async def trc20_address_received(
 
     await state.update_data(payout_address=address)
     data = await state.get_data()
-    amount = data.get("withdrawal_amount", "")
+    amount = Decimal(data.get("withdrawal_amount", "0"))
 
     await state.set_state(WithdrawalSG.confirming_withdrawal)
     await message.answer(
         f"تأیید درخواست برداشت:\n\n"
-        f"مبلغ: {amount} واحد\n"
+        f"مبلغ: <b>{int(amount):,} تومان</b>\n"
         f"روش: TRC20\n"
         f"آدرس: <code>{address}</code>\n\n"
         "آیا مطمئن هستید؟",
@@ -397,12 +424,12 @@ async def sheba_number_received(
 
     await state.update_data(payout_address=sheba)
     data = await state.get_data()
-    amount = data.get("withdrawal_amount", "")
+    amount = Decimal(data.get("withdrawal_amount", "0"))
 
     await state.set_state(WithdrawalSG.confirming_withdrawal)
     await message.answer(
         f"تأیید درخواست برداشت:\n\n"
-        f"مبلغ: {amount} واحد\n"
+        f"مبلغ: <b>{int(amount):,} تومان</b>\n"
         f"روش: شبا\n"
         f"شماره شبا: <code>{sheba}</code>\n\n"
         "آیا مطمئن هستید؟",
@@ -419,7 +446,6 @@ async def withdrawal_confirm(
         callback: CallbackQuery,
         session: AsyncSession,
         state: FSMContext,
-        user: User | None = None,
 ) -> None:
     if callback.data == "cancel_withdraw":
         await state.clear()
@@ -433,7 +459,7 @@ async def withdrawal_confirm(
         return
 
     data = await state.get_data()
-    amount_str = data.get("withdrawal_amount", "")
+    amount_str = data.get("withdrawal_amount", "0")
     method = data.get("payout_method", "")
     address = data.get("payout_address", "")
 
@@ -442,14 +468,64 @@ async def withdrawal_confirm(
     except Exception:
         amount = Decimal("0")
 
-    await callback.answer()
+    if amount <= 0:
+        await callback.answer("❌ مبلغ نامعتبر است.", show_alert=True)
+        await state.clear()
+        return
+
+    # قفل کردن سطر کاربر در دیتابیس برای جلوگیری از Race Condition
+    stmt = (
+        select(User)
+        .where(User.telegram_id == callback.from_user.id)
+        .with_for_update()
+    )
+    user = (await session.execute(stmt)).scalar_one_or_none()
+
+    if not user:
+        await callback.answer("❌ کاربر یافت نشد.", show_alert=True)
+        await state.clear()
+        return
+
+    # بررسی مجدد موجودی کیف پول
+    if user.wallet_balance < amount:
+        await callback.answer("❌ موجودی کیف پول شما کافی نیست.", show_alert=True)
+        await state.clear()
+        return
+
+    try:
+        # کسر موجودی از کیف پول کاربر
+        user.wallet_balance -= amount
+
+        # ثبت درخواست برداشت در دیتابیس
+        withdrawal_req = WithdrawalRequest(
+            user_id=user.id,
+            amount=amount,
+            payout_method=method,
+            payout_address=address,
+            status=WithdrawalStatus.PENDING,
+        )
+        session.add(withdrawal_req)
+
+        await session.commit()
+    except Exception as e:
+        await session.rollback()
+        logger.error(f"خطا در ثبت درخواست برداشت: {e}")
+        await callback.answer("❌ خطای سیستمی در ثبت درخواست.", show_alert=True)
+        await state.clear()
+        return
+
     await state.clear()
+    await callback.answer("✅ درخواست ثبت شد.")
+
+    method_title = "TRC20 (ترون)" if method == "payout_trc20" else "شماره شبا"
+
     await callback.message.answer(
-        f"✅ درخواست برداشت ثبت شد!\n\n"
-        f"مبلغ: {amount} واحد\n"
-        f"روش: {'TRC20' if method == 'payout_trc20' else 'شبا'}\n"
-        f"مقصد: <code>{address}</code>\n\n"
-        "پس از بررسی توسط پشتیبانی، مبلغ به حساب شما واریز خواهد شد.",
+        f"✅ <b>درخواست برداشت شما با موفقیت ثبت شد!</b>\n\n"
+        f"🆔 <b>کد پیگیری درخواست:</b> <code>{withdrawal_req.id}</code>\n"
+        f"💰 <b>مبلغ:</b> <b>{int(amount):,} تومان</b>\n"
+        f"💳 <b>روش تسویه:</b> {method_title}\n"
+        f"📍 <b>مقصد:</b> <code>{address}</code>\n\n"
+        f"🔹 مبلغ از کیف پول شما کسر گردید و پس از بررسی ادمین، واریز انجام خواهد شد.",
         parse_mode="HTML",
         reply_markup=get_main_menu_keyboard(
             is_admin=callback.from_user.id in settings.ADMIN_IDS

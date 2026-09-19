@@ -38,6 +38,8 @@ from database.models import (
     License,
     Product,
     User,
+    WithdrawalRequest,
+    WithdrawalStatus,
 )
 
 logger = logging.getLogger(__name__)
@@ -160,12 +162,21 @@ async def show_stats(call: CallbackQuery, session: AsyncSession) -> None:
                              )
                          ).scalar() or 0
 
+    pending_withdrawals = (
+                              await session.execute(
+                                  select(func.count(WithdrawalRequest.id)).where(
+                                      WithdrawalRequest.status == WithdrawalStatus.PENDING
+                                  )
+                              )
+                          ).scalar() or 0
+
     text = (
         f"📊 <b>آمار و گزارشات سیستم</b>\n\n"
         f"👥 کل کاربران: <b>{user_count:,}</b>\n"
         f"🧾 کل فاکتورها: <b>{order_count:,}</b>\n\n"
         f"🔑 لایسنس‌های فروخته‌شده: <b>{sold_licenses:,}</b>\n"
         f"🟢 لایسنس‌های موجود: <b>{available_licenses:,}</b>\n\n"
+        f"⏳ درخواست‌های برداشت در انتظار تسویه: <b>{pending_withdrawals:,}</b>\n\n"
         f"💰 <b>کل درآمد تاییدشده:</b>\n"
         f"  ▫️ ریالی: <b>{total_irr:,} تومان</b>\n"
         f"  ▫️ تتری: <b>{total_usdt:,.2f} USDT</b>"
@@ -551,7 +562,6 @@ async def process_prod_price_usdt(
     data = await state.get_data()
     title_val = data["title"]
 
-    # Auto-generate unique slug
     random_hex = secrets.token_hex(4)
     slug = f"prod-{random_hex}"
 
@@ -814,3 +824,154 @@ async def confirm_broadcast(
             admin_chat_id=call.from_user.id,
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# 8. Withdrawal Requests Management
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data.in_({"admin_withdrawals", "admin:withdrawals"}))
+async def show_withdrawals(call: CallbackQuery, session: AsyncSession) -> None:
+    """Show list of pending withdrawal requests."""
+    stmt = (
+        select(WithdrawalRequest)
+        .where(WithdrawalRequest.status == WithdrawalStatus.PENDING)
+        .order_by(WithdrawalRequest.created_at.desc())
+    )
+    requests = (await session.execute(stmt)).scalars().all()
+
+    if not requests:
+        await call.answer("هیچ درخواست برداشتی در انتظار تسویه نیست.", show_alert=True)
+        return
+
+    builder = InlineKeyboardBuilder()
+    for req in requests:
+        method_label = "TRC20" if req.payout_method == "payout_trc20" else "شبا"
+        builder.button(
+            text=f"⏳ #{req.id} | {int(req.amount):,} تومان ({method_label})",
+            callback_data=f"withdrawal_view:{req.id}",
+        )
+    builder.button(text="🔙 بازگشت", callback_data="admin_main")
+    builder.adjust(1)
+
+    await call.message.edit_text(
+        "📤 <b>لیست درخواست‌های برداشت در انتظار تسویه:</b>\n"
+        "جهت بررسی و تعیین تکلیف روی درخواست موردنظر کلیک کنید:",
+        reply_markup=builder.as_markup(),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("withdrawal_view:"))
+async def view_withdrawal(call: CallbackQuery, session: AsyncSession) -> None:
+    """View details of a single withdrawal request."""
+    req_id = int(call.data.split(":")[-1])
+    req = await session.scalar(
+        select(WithdrawalRequest).where(WithdrawalRequest.id == req_id)
+    )
+
+    if not req:
+        await call.answer("❌ درخواست یافت نشد.", show_alert=True)
+        return
+
+    user = await session.scalar(select(User).where(User.id == req.user_id))
+    user_info = (
+        f"<code>{user.telegram_id}</code> (@{user.username})"
+        if user and user.username
+        else f"<code>{user.telegram_id if user else 'نامشخص'}</code>"
+    )
+
+    method_title = "TRC20 (ترون)" if req.payout_method == "payout_trc20" else "شماره شبا"
+
+    text = (
+        f"📤 <b>جزئیات درخواست برداشت #{req.id}</b>\n\n"
+        f"👤 <b>کاربر:</b> {user_info}\n"
+        f"💰 <b>مبلغ:</b> <b>{int(req.amount):,} تومان</b>\n"
+        f"💳 <b>روش تسویه:</b> {method_title}\n"
+        f"📍 <b>آدرس/شبا:</b> <code>{req.payout_address}</code>\n"
+        f"📌 <b>وضعیت:</b> {req.status.value if hasattr(req.status, 'value') else req.status}"
+    )
+
+    builder = InlineKeyboardBuilder()
+    if req.status == WithdrawalStatus.PENDING:
+        builder.button(text="✅ تأیید و پرداخت شد", callback_data=f"withdrawal_approve:{req.id}")
+        builder.button(text="❌ رد و عودت وجه", callback_data=f"withdrawal_reject:{req.id}")
+    builder.button(text="🔙 بازگشت به لیست", callback_data="admin_withdrawals")
+    builder.adjust(2, 1)
+
+    await call.message.edit_text(text, parse_mode="HTML", reply_markup=builder.as_markup())
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("withdrawal_approve:"))
+async def approve_withdrawal(call: CallbackQuery, session: AsyncSession, bot: Bot) -> None:
+    """Approve a pending withdrawal request."""
+    req_id = int(call.data.split(":")[-1])
+    req = await session.scalar(
+        select(WithdrawalRequest).where(WithdrawalRequest.id == req_id).with_for_update()
+    )
+
+    if not req or req.status != WithdrawalStatus.PENDING:
+        await call.answer("❌ این درخواست معتبر نیست یا قبلاً تعیین تکلیف شده است.", show_alert=True)
+        return
+
+    req.status = WithdrawalStatus.APPROVED
+    await session.commit()
+
+    user = await session.scalar(select(User).where(User.id == req.user_id))
+    if user:
+        try:
+            await bot.send_message(
+                chat_id=user.telegram_id,
+                text=(
+                    f"🎉 <b>درخواست برداشت شما واریز شد!</b>\n\n"
+                    f"🆔 کد پیگیری: <code>{req.id}</code>\n"
+                    f"💰 مبلغ: <b>{int(req.amount):,} تومان</b>\n\n"
+                    f"✅ مبلغ درخواستی با موفقیت به حساب/کیف‌پول شما واریز گردید."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            logger.error("Failed to send withdrawal approval notice to user %s: %s", user.telegram_id, exc)
+
+    await call.answer("✅ درخواست تسویه شد و پیام واریز برای کاربر ارسال گردید.", show_alert=True)
+    await show_withdrawals(call, session)
+
+
+@router.callback_query(F.data.startswith("withdrawal_reject:"))
+async def reject_withdrawal(call: CallbackQuery, session: AsyncSession, bot: Bot) -> None:
+    """Reject a pending withdrawal request and refund wallet balance."""
+    req_id = int(call.data.split(":")[-1])
+    req = await session.scalar(
+        select(WithdrawalRequest).where(WithdrawalRequest.id == req_id).with_for_update()
+    )
+
+    if not req or req.status != WithdrawalStatus.PENDING:
+        await call.answer("❌ این درخواست معتبر نیست یا قبلاً تعیین تکلیف شده است.", show_alert=True)
+        return
+
+    user = await session.scalar(select(User).where(User.id == req.user_id).with_for_update())
+
+    req.status = WithdrawalStatus.REJECTED
+    if user:
+        user.wallet_balance += req.amount
+
+    await session.commit()
+
+    if user:
+        try:
+            await bot.send_message(
+                chat_id=user.telegram_id,
+                text=(
+                    f"❌ <b>درخواست برداشت شما رد شد.</b>\n\n"
+                    f"🆔 کد پیگیری: <code>{req.id}</code>\n"
+                    f"💰 مبلغ: <b>{int(req.amount):,} تومان</b>\n\n"
+                    f"🔄 مبلغ درخواستی به موجودی کیف پول شما بازگردانده شد."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            logger.error("Failed to send withdrawal rejection notice to user %s: %s", user.telegram_id, exc)
+
+    await call.answer("❌ درخواست رد شد و مبلغ به کیف پول کاربر عودت داده شد.", show_alert=True)
+    await show_withdrawals(call, session)

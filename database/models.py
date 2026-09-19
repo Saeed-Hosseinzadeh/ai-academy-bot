@@ -146,6 +146,12 @@ class LicenseStatus(str, enum.Enum):
     SUSPENDED = "suspended"
 
 
+class WithdrawalStatus(str, enum.Enum):
+    PENDING = "pending"
+    PAID = "paid"
+    REJECTED = "rejected"
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -394,6 +400,10 @@ class ConsultationLead(TimestampMixin, Base):
     user: Mapped[Optional["User"]] = relationship("User", back_populates="consultation_leads")
 
 
+# ---------------------------------------------------------------------------
+# Ticket Models
+# ---------------------------------------------------------------------------
+
 class Ticket(TimestampMixin, Base):
     __tablename__ = "tickets"
 
@@ -432,3 +442,26 @@ class TicketReply(TimestampMixin, Base):
 
     ticket: Mapped["Ticket"] = relationship("Ticket", back_populates="replies")
     author: Mapped[Optional["User"]] = relationship("User")
+
+
+# ---------------------------------------------------------------------------
+# Withdrawal Models
+# ---------------------------------------------------------------------------
+
+class WithdrawalRequest(TimestampMixin, Base):
+    __tablename__ = "withdrawal_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    payout_method: Mapped[str] = mapped_column(String(32), nullable=False)  # payout_trc20 یا payout_sheba
+    payout_address: Mapped[str] = mapped_column(String(256), nullable=False)
+    status: Mapped[WithdrawalStatus] = mapped_column(
+        SqlEnum(WithdrawalStatus, name="withdrawalstatus"),
+        default=WithdrawalStatus.PENDING,
+        nullable=False,
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    user: Mapped["User"] = relationship("User")
