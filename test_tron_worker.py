@@ -1,91 +1,116 @@
-import asyncio
+"""Offline checkout regressions. All transfers, web requests and Telegram calls are local fixtures."""
+import os
+import unittest
+from datetime import datetime, timezone
 from decimal import Decimal
-from aiogram import Bot
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+os.environ.setdefault("BOT_TOKEN", "123456:offline")
+os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from core.config import config
-from core.database import async_session
-from database.models import User, Product, License, Invoice, InvoiceStatus, PaymentMethod
-from services.tron_worker import TronWorker, TronTransfer
-
-# ⚠️ آیدی عددی تلگرام خودت را اینجا قرار بده
-YOUR_TELEGRAM_ID = 100001
+from database.models import Base, Invoice, InvoiceStatus, License, Order, OrderStatus, PaymentMethod, Product, User
+from services.tron_worker import TronTransfer, TronWorker
+from webhooks.zibal import zibal_callback_handler
 
 
-async def test_tron_logic():
-    print("🚀 شروع تست منطق TronWorker...")
-
-    async with async_session() as session:
-        # ۱. آماده‌سازی کاربر
-        user = await session.scalar(select(User).where(User.telegram_id == YOUR_TELEGRAM_ID))
-        if not user:
-            user = User(telegram_id=YOUR_TELEGRAM_ID, full_name="کاربر تتر", referral_code="TRON_REF")
-            session.add(user)
+class PaymentTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        self.sessions = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+        async with self.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with self.sessions() as session:
+            grandparent = User(telegram_id=1)
+            parent = User(telegram_id=2, referred_by=grandparent)
+            self.buyer = User(telegram_id=3, referred_by=parent)
+            product = Product(title="Product", slug="product", price_irr=100, price_usdt=1)
+            session.add_all([self.buyer, product])
             await session.flush()
+            self.invoice = Invoice(user_id=self.buyer.id, telegram_id=3, product_id=product.id,
+                                   amount=Decimal("1.0001"), amount_usdt=Decimal("1.0001"), amount_irr=100,
+                                   deposit_address="wallet", payment_method=PaymentMethod.CRYPTO)
+            session.add(self.invoice)
+            await session.flush()
+            session.add(Order(user_id=self.buyer.id, invoice_id=self.invoice.id, product_id=product.id,
+                              unit_price=100, total_price=100, quantity=1))
+            await session.commit()
+        self.bot = AsyncMock()
+        self.worker = TronWorker(self.sessions, None, "contract", "wallet", bot=self.bot)
 
-        # ۲. ایجاد محصول و لایسنس جدید برای تست
-        product = Product(name="اشتراک پریمیوم تتری", price_irr=300000, price_usdt=Decimal("5.00"))
-        session.add(product)
-        await session.flush()
+    async def asyncTearDown(self):
+        await self.engine.dispose()
 
-        license_obj = License(product_id=product.id, license_data="TRON-KEY-5555", is_used=False)
-        session.add(license_obj)
-        await session.flush()
+    async def test_exact_chain_match_restock_and_replay(self):
+        def transfer(amount, wallet="wallet"):
+            return TronTransfer("f" * 64, Decimal(amount), wallet, "sender", True, datetime.now(timezone.utc), {})
 
-        # ۳. ساخت فاکتور معلق تتری با TxID مشخص
-        mock_txid = "a1b2c3d4e5f67890123456789012345678901234567890123456789012345678"
-        invoice = Invoice(
-            telegram_id=YOUR_TELEGRAM_ID,
-            product_id=product.id,
-            amount_irr=300000,
-            amount_usdt=Decimal("5.00"),
-            payment_method=PaymentMethod.USDT.value,
-            authority=None,
-            txid=mock_txid,
-            status=InvoiceStatus.PENDING.value
-        )
-        session.add(invoice)
-        await session.commit()
-        invoice_id = invoice.id
-        print(f"✅ فاکتور معلق تتر با ID #{invoice_id} و TxID ساختگی ایجاد شد.")
+        self.worker.get_recent_transfers = AsyncMock(return_value=[transfer("1.0000"), transfer("1.0001", "other")])
+        await self.worker.process_pending_invoices()
+        async with self.sessions() as session:
+            self.assertEqual((await session.get(Invoice, self.invoice.id)).status, InvoiceStatus.PENDING)
+        self.worker.get_recent_transfers = AsyncMock(return_value=[transfer("1.0001")])
+        await self.worker.process_pending_invoices()
+        await self.worker.process_pending_invoices()
+        async with self.sessions() as session:
+            self.assertEqual((await session.get(Invoice, self.invoice.id)).status, InvoiceStatus.PAID)
+            self.assertEqual((await session.scalar(select(Order))).status, OrderStatus.PROCESSING)
+            session.add(License(product_id=self.invoice.product_id, key="<key>"))
+            await session.commit()
+        await self.worker.retry_pending_delivery()
+        await self.worker.retry_pending_delivery()
+        async with self.sessions() as session:
+            self.assertEqual((await session.scalar(select(Order))).status, OrderStatus.COMPLETED)
+            self.assertEqual((await session.scalar(select(License))).invoice_id, self.invoice.id)
+            self.assertEqual(list(await session.scalars(select(User.wallet_balance).order_by(User.telegram_id))), [5, 15, 0])
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        self.assertIn("&lt;key&gt;", self.bot.send_message.await_args.args[1])
 
-    # ۴. شبیه‌سازی پردازش TronWorker
-    bot = Bot(token=config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    worker = TronWorker(bot=bot, session_factory=async_session)
+    async def test_zibal_requires_track_amount_and_matching_order(self):
+        async with self.sessions() as session:
+            invoice = await session.get(Invoice, self.invoice.id)
+            invoice.payment_method, invoice.tx_hash = PaymentMethod.CARD, "123"
+            await session.commit()
+        request = SimpleNamespace(method="GET", query={"orderId": str(self.invoice.id), "trackId": "123"},
+                                  app={"session_factory": self.sessions, "bot": self.bot,
+                                       "settings": SimpleNamespace(ZIBAL_MERCHANT="offline")})
+        with patch("webhooks.zibal.verify_zibal_payment", new_callable=AsyncMock) as verify:
+            for proof in ({}, {"amount": 999}, {"amount": 1000, "orderId": "someone-else"}):
+                verify.return_value = True, "", proof
+                await zibal_callback_handler(request)
+            async with self.sessions() as session:
+                self.assertEqual((await session.get(Invoice, self.invoice.id)).status, InvoiceStatus.PENDING)
+            verify.return_value = True, "", {"amount": 1000, "orderId": str(self.invoice.id)}
+            await zibal_callback_handler(request)
+            await zibal_callback_handler(request)
+            self.bot.send_message.assert_awaited_once()
 
-    # ساخت یک واریزی ساختگی مشابه پاسخ شبکه ترون
-    fake_transfer = TronTransfer(
-        txid=mock_txid,
-        to_address=worker.wallet_address or "TYourWalletAddressHere",
-        from_address="TUserSenderAddressHere",
-        amount_usdt=Decimal("5.00"),
-        contract_address=worker.contract_address,
-        confirmed=True,
-        timestamp=1600000000,
-        raw={}
-    )
+    async def test_discounted_wallet_checkout_debits_and_delivers_once(self):
+        from bot.handlers.payment_handlers import handle_pay_wallet
+        from database.models import DiscountCode
+        async with self.sessions() as session:
+            buyer = await session.get(User, self.buyer.id)
+            buyer.wallet_balance = 150
+            coupon = DiscountCode(code="HALF", discount_percent=50, max_usage=1)
+            session.add_all([coupon, License(product_id=self.invoice.product_id, key="wallet-key")])
+            await session.commit()
 
-    # اورراید کردن موقت get_recent_transfers برای تست بدون نیاز به شبکه واقعی
-    async def mock_get_transfers(limit: int = 50):
-        return [fake_transfer]
-
-    worker.get_recent_transfers = mock_get_transfers
-
-    print("🔄 در حال اجرای process_pending_invoices...")
-    await worker.process_pending_invoices()
-
-    # ۵. بررسی نتیجه تغییر وضعیت در دیتابیس
-    async with async_session() as session:
-        updated_invoice = await session.scalar(select(Invoice).where(Invoice.id == invoice_id))
-        print(f"📌 وضعیت نهایی فاکتور در دیتابیس: {updated_invoice.status}")
-        if updated_invoice.status == InvoiceStatus.PAID.value:
-            print("🎉 تست TronWorker کاملاً موفقیت‌آمیز بود!")
-        else:
-            print("❌ خطا: وضعیت فاکتور به PAID تغییر نکرد.")
-
-    await bot.session.close()
-
-if __name__ == "__main__":
-    asyncio.run(test_tron_logic())
+        state, callback = AsyncMock(), AsyncMock()
+        callback.data = f"pay_wallet:{self.invoice.product_id}"
+        callback.message.message_id = 123
+        callback.from_user.id = self.buyer.telegram_id
+        state.get_data.return_value = dict(product_id=self.invoice.product_id, final_price_irr="50",
+                                           applied_discount_id=coupon.id)
+        async with self.sessions() as session:
+            await handle_pay_wallet(callback, state, session)
+        async with self.sessions() as session:
+            await handle_pay_wallet(callback, state, session)
+        async with self.sessions() as session:
+            self.assertEqual((await session.get(User, self.buyer.id)).wallet_balance, 100)
+            self.assertEqual((await session.get(DiscountCode, coupon.id)).used_count, 1)
+            self.assertEqual((await session.scalar(select(License))).user_id, self.buyer.id)
+            self.assertEqual(list(await session.scalars(select(User.wallet_balance).order_by(User.telegram_id))),
+                             [Decimal("2.5"), Decimal("7.5"), 100])

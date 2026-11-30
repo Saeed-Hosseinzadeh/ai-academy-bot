@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     DateTime,
@@ -232,7 +233,7 @@ class Product(TimestampMixin, Base):
     price_usdt: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 4), nullable=True, default=Decimal("0.0000"))
 
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    meta: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    meta: Mapped[Optional[dict]] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
 
     category_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("categories.id", ondelete="SET NULL"), nullable=True
@@ -327,7 +328,9 @@ class Invoice(TimestampMixin, Base):
         SqlEnum(PaymentMethod, name="paymentmethod"),
         nullable=True
     )
-    tx_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    delivery_due_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deposit_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    tx_hash: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True)
     paid_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -467,3 +470,31 @@ class WithdrawalRequest(TimestampMixin, Base):
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     user: Mapped["User"] = relationship("User", back_populates="withdrawals")
+
+
+class BroadcastStatus(str, enum.Enum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+
+
+class BroadcastJob(TimestampMixin, Base):
+    __tablename__ = "broadcast_jobs"
+    __table_args__ = (Index("uq_broadcast_source", "from_chat_id", "message_id", unique=True),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    admin_id: Mapped[int] = mapped_column(BigInteger)
+    from_chat_id: Mapped[int] = mapped_column(BigInteger)
+    message_id: Mapped[int] = mapped_column(Integer)
+    status: Mapped[BroadcastStatus] = mapped_column(
+        SqlEnum(BroadcastStatus, name="broadcaststatus"), default=BroadcastStatus.PENDING
+    )
+    last_user_id: Mapped[int] = mapped_column(default=0)
+    success_count: Mapped[int] = mapped_column(default=0)
+    fail_count: Mapped[int] = mapped_column(default=0)
+
+class LeadQuestion(Base):
+    __tablename__ = "lead_questions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    keyword: Mapped[str] = mapped_column(String(64), nullable=False)
+    prompt: Mapped[str] = mapped_column(String(256), nullable=False)

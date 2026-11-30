@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     # Telegram
     # -----------------------------------------------------------------------
     BOT_TOKEN: str
+    CHANNEL_INVITE_URL: str = ""
     REQUIRED_CHANNEL: str = ""
 
     # -----------------------------------------------------------------------
@@ -94,6 +95,9 @@ class Settings(BaseSettings):
     # Payment Gateways
     # -----------------------------------------------------------------------
     TRON_WALLET_ADDRESS: str = os.getenv("TRON_WALLET_ADDRESS", "")
+    WEBHOOK_PORT: int = 8080
+    TRON_API_KEY: Optional[str] = None
+    USDT_CONTRACT_ADDRESS: str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
     ZIBAL_MERCHANT: str = ""
     ZIBAL_CALLBACK_URL: str = ""
 

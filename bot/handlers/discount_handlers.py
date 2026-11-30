@@ -47,7 +47,7 @@ def _get_discount_cancel_kb(product_id: int) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text="❌ انصراف و بازگشت به خرید",
-                    callback_data=f"buy_{product_id}",
+                    callback_data=f"select_product:{product_id}",
                 )
             ]
         ]
@@ -167,6 +167,7 @@ async def process_discount_code_submission(
         applied_discount_id=discount.id,
         original_price=str(original_price),
         final_price_irr=str(discounted_price),
+        final_price_usdt=str(product.price_usdt * discounted_price / original_price if original_price and product.price_usdt else 0),
         product_id=product.id,
     )
     await state.set_state(None)

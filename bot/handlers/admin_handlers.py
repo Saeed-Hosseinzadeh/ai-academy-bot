@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from aiogram import Bot, F, Router, html
@@ -31,6 +32,7 @@ from database.models import (
     ConsultationLead,
     Invoice,
     InvoiceStatus,
+    PaymentMethod,
     LeadStatus,
     License,
     Product,
@@ -102,20 +104,10 @@ async def show_stats(call: CallbackQuery, session: AsyncSession) -> None:
     user_count = (await session.execute(select(func.count(User.id)))).scalar() or 0
     order_count = (await session.execute(select(func.count(Invoice.id)))).scalar() or 0
 
-    total_irr_raw = (
-        await session.execute(
-            select(func.sum(Invoice.amount_irr)).where(Invoice.status == InvoiceStatus.PAID)
-        )
-    ).scalar() or 0
-    total_irr = int(total_irr_raw)
-
-    total_usdt_raw = (
-        await session.execute(
-            select(func.sum(Invoice.amount_usdt)).where(Invoice.status == InvoiceStatus.PAID)
-        )
-    ).scalar() or 0
-    total_usdt = Decimal(str(total_usdt_raw))
-
+    irr, usdt = sales_totals()
+    total_irr, total_usdt = (await session.execute(
+        select(irr, usdt).where(Invoice.status == InvoiceStatus.PAID)
+    )).one()
     sold_licenses = (
         await session.execute(
             select(func.count(License.id)).where(License.is_used.is_(True))
@@ -148,9 +140,56 @@ async def show_stats(call: CallbackQuery, session: AsyncSession) -> None:
         f"  ▫️ تتری: <b>{total_usdt:,.2f} USDT</b>"
     )
 
-    await call.message.edit_text(text, reply_markup=get_admin_main_kb(), parse_mode="HTML")
+    builder = InlineKeyboardBuilder()
+    for days, label in REPORT_PERIODS.items():
+        builder.button(text=label, callback_data=f"admin_report:{days}:0")
+    builder.button(text="بازگشت", callback_data="admin_main")
+    builder.adjust(3, 1)
+    await call.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
     await call.answer()
 
+
+REPORT_PERIODS = {1: "۲۴ ساعت اخیر", 7: "۷ روز اخیر", 30: "۳۰ روز اخیر"}
+
+
+def sales_totals():
+    fiat = Invoice.payment_method.in_((PaymentMethod.CARD, PaymentMethod.WALLET))
+    crypto = Invoice.payment_method.in_((PaymentMethod.CRYPTO, PaymentMethod.USDT))
+    return (
+        func.coalesce(func.sum(func.coalesce(Invoice.amount_irr, Invoice.amount)).filter(fiat), 0),
+        func.coalesce(func.sum(func.coalesce(Invoice.amount_usdt, Invoice.amount)).filter(crypto), 0),
+    )
+
+
+@router.callback_query(F.data.startswith("admin_report:"))
+async def show_period_report(call: CallbackQuery, session: AsyncSession) -> None:
+    _, raw_days, raw_page = call.data.split(":")
+    days, page = int(raw_days), int(raw_page)
+    if days not in REPORT_PERIODS or page < 0:
+        await call.answer("بازه نامعتبر است.", show_alert=True)
+        return
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    filters = (Invoice.status == InvoiceStatus.PAID,
+               func.coalesce(Invoice.paid_at, Invoice.updated_at) >= since)
+    metrics = (func.count(Invoice.id), *sales_totals())
+    count, irr, usdt = (await session.execute(select(*metrics).where(*filters))).one()
+    rows = (await session.execute(
+        select(Product.title, *metrics).select_from(Invoice).join(Product)
+        .where(*filters).group_by(Product.id, Product.title)
+        .order_by(func.count(Invoice.id).desc(), Product.id).offset(page * 8).limit(9)
+    )).all()
+    lines = [f"فروش {REPORT_PERIODS[days]}",
+             f"مجموع {count:,} خرید · {irr:,} تومان · {usdt:,} USDT"]
+    for title, qty, toman, tether in rows[:8]:
+        lines.append(f"{html.quote(title)} · {qty:,} خرید · {toman:,} تومان · {tether:,} USDT")
+    builder = InlineKeyboardBuilder()
+    if page:
+        builder.button(text="قبلی", callback_data=f"admin_report:{days}:{page-1}")
+    if len(rows) > 8:
+        builder.button(text="بعدی", callback_data=f"admin_report:{days}:{page+1}")
+    builder.button(text="بازگشت به آمار", callback_data="admin_stats")
+    await call.message.edit_text("\n\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await call.answer()
 
 # ---------------------------------------------------------------------------
 # 3. Product Management
@@ -629,7 +668,7 @@ async def process_prod_price_irr(message: Message, state: FSMContext) -> None:
     raw = (message.text or "").strip().replace(",", "").replace("،", "")
     try:
         price_irr = Decimal(raw).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        if price_irr < 0:
+        if not price_irr.is_finite() or not 0 <= price_irr < Decimal("1e14"):
             raise ValueError()
     except Exception:
         await message.answer(
@@ -655,7 +694,7 @@ async def process_prod_price_usdt(
     raw = (message.text or "").strip()
     try:
         price_usdt = Decimal(raw)
-        if price_usdt < 0:
+        if not price_usdt.is_finite() or not 0 <= price_usdt < Decimal("1e14"):
             raise ValueError()
     except Exception:
         await message.answer(
@@ -1091,7 +1130,7 @@ async def reject_withdrawal(call: CallbackQuery, session: AsyncSession, bot: Bot
         await call.answer("❌ این درخواست معتبر نیست یا قبلاً تعیین تکلیف شده است.", show_alert=True)
         return
 
-    user = await session.scalar(select(User).where(User.id == req.user_id).with_for_update())
+    user = await session.scalar(select(User).where(User.id == req.user_id).with_for_update().execution_options(populate_existing=True))
 
     req.status = WithdrawalStatus.REJECTED
     if user:

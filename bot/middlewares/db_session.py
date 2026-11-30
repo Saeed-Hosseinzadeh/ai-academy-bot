@@ -53,21 +53,32 @@ class DbSessionMiddleware(BaseMiddleware):
 
             from_user: TelegramUser | None = getattr(event, "from_user", None)
             if from_user is not None:
-                db_user = await self._upsert_user(session, from_user)
+                db_user, created = await self._upsert_user(session, from_user)
+                data["new_registration"] = created
                 data["user"] = db_user
 
+            # Keep first-touch referrals even if channel enrollment interrupts /start.
+            if data.get("new_registration"):
+                parts = (getattr(event, "text", "") or "").split(maxsplit=1)
+                if len(parts) == 2 and parts[0].split("@")[0] == "/start":
+                    code = parts[1].strip().removeprefix("ref_")
+                    referrer = await session.scalar(select(User.id).where(User.referral_code == code))
+                    if referrer and referrer != db_user.id:
+                        db_user.referred_by_id = referrer
+                        await session.flush()
             return await handler(event, data)
 
     async def _upsert_user(
         self, session, from_user: TelegramUser
-    ) -> User:
+    ) -> tuple[User, bool]:
         """Return the ORM User row for this telegram user, creating/updating it."""
         result = await session.execute(
             select(User).where(User.telegram_id == from_user.id)
         )
         db_user = result.scalar_one_or_none()
 
-        if db_user is None:
+        created = db_user is None
+        if created:
             db_user = User(
                 telegram_id=from_user.id,
                 username=from_user.username,
@@ -89,4 +100,4 @@ class DbSessionMiddleware(BaseMiddleware):
 
         # Refresh so relationship attributes / defaults are fully populated.
         await session.refresh(db_user)
-        return db_user
+        return db_user, created

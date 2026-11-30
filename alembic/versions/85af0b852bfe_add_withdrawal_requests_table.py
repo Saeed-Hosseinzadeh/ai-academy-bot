@@ -20,6 +20,19 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     """Upgrade schema."""
+    conn = op.get_bind()
+    inspector = sa.inspect(conn)
+    if not inspector.has_table("users"):
+        from database.models import Base
+        Base.metadata.create_all(conn)
+        return
+    if inspector.has_table("withdrawal_requests") and inspector.has_table("invoices"):
+        if "tx_hash" in {c["name"] for c in inspector.get_columns("invoices")}:
+            return
+    # Preserve the historical upgrade for the exact legacy schema only.
+    if not (inspector.has_table("invoices") and "authority" in {c["name"] for c in inspector.get_columns("invoices")}):
+        raise RuntimeError("Unrecognized legacy schema; review on a restored backup.")
+
     # ایجاد Enumهای جدید در PostgreSQL قبل از تغییر ستون‌ها
     ticketstatus_enum = postgresql.ENUM('OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED', name='ticketstatus')
     ticketstatus_enum.create(op.get_bind(), checkfirst=True)

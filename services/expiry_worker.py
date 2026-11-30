@@ -34,7 +34,7 @@ def _build_renewal_keyboard(product_id: int) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text="🔄 تمدید اشتراک",
-                    callback_data=f"renew_product_{product_id}",
+                    callback_data=f"select_product:{product_id}",
                 )
             ]
         ]

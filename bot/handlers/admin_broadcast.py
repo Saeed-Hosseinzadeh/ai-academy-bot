@@ -12,6 +12,7 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ContentType
 from aiogram.exceptions import (
     TelegramAPIError,
+    TelegramBadRequest,
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
@@ -19,12 +20,14 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from bot.filters.admin_filter import IsAdmin
 from database.models import BroadcastJob, BroadcastStatus, User
 
 logger = logging.getLogger(__name__)
+_tasks: set[asyncio.Task] = set()
 
 broadcast_router = Router(name="admin_broadcast")
 broadcast_router.message.filter(IsAdmin())
@@ -44,81 +47,45 @@ async def run_resumable_broadcast(
     job_id: int,
 ) -> None:
     """Execute or resume a broadcast job with database checkpoints."""
-    async with session_maker() as session:
-        job = await session.scalar(select(BroadcastJob).where(BroadcastJob.id == job_id))
-        if not job or job.status == BroadcastStatus.COMPLETED:
-            return
-
-        job.status = BroadcastStatus.IN_PROGRESS
-        await session.commit()
-
-        admin_id = job.admin_id
-        from_chat_id = job.from_chat_id
-        msg_id = job.message_id
-        last_user_id = job.last_user_id
-        success_count = job.success_count
-        fail_count = job.fail_count
-
     while True:
         async with session_maker() as session:
-            # دریافت ۲۰ کاربر بعدی
-            stmt = (
-                select(User.telegram_id, User.id)
-                .where(User.is_banned.is_(False), User.id > last_user_id)
-                .order_by(User.id.asc())
-                .limit(20)
+            job = await session.scalar(
+                select(BroadcastJob).where(BroadcastJob.id == job_id).with_for_update()
             )
-            users_batch = (await session.execute(stmt)).all()
-
-            if not users_batch:
-                job_to_finish = await session.scalar(
-                    select(BroadcastJob).where(BroadcastJob.id == job_id)
-                )
-                if job_to_finish:
-                    job_to_finish.status = BroadcastStatus.COMPLETED
-                    await session.commit()
+            if not job or job.status == BroadcastStatus.COMPLETED:
+                return
+            recipient = (await session.execute(
+                select(User.id, User.telegram_id)
+                .where(User.is_active.is_(True), User.is_banned.is_(False), User.id > job.last_user_id)
+                .order_by(User.id).limit(1)
+            )).first()
+            if recipient is None:
+                admin_id = job.admin_id
+                success_count, fail_count = job.success_count, job.fail_count
+                job.status = BroadcastStatus.COMPLETED
+                await session.commit()
                 break
 
-            current_batch_last_id = last_user_id
-            for tg_id, user_db_id in users_batch:
-                try:
-                    await bot.copy_message(
-                        chat_id=tg_id,
-                        from_chat_id=from_chat_id,
-                        message_id=msg_id,
-                    )
-                    success_count += 1
-                    await asyncio.sleep(0.04)  # رعایت لیمیت تلگرام (~۲۵ پیام در ثانیه)
-                except TelegramForbiddenError:
-                    fail_count += 1
-                except TelegramRetryAfter as e:
-                    await asyncio.sleep(e.retry_after)
-                    try:
-                        await bot.copy_message(
-                            chat_id=tg_id,
-                            from_chat_id=from_chat_id,
-                            message_id=msg_id,
-                        )
-                        success_count += 1
-                    except Exception:
-                        fail_count += 1
-                except Exception as exc:
-                    logger.warning("Failed broadcast to user %s: %s", tg_id, exc)
-                    fail_count += 1
-
-                current_batch_last_id = user_db_id
-
-            # ذخیره چک‌پوینت در دیتابیس
-            last_user_id = current_batch_last_id
-            job_to_update = await session.scalar(
-                select(BroadcastJob).where(BroadcastJob.id == job_id)
-            )
-            if job_to_update:
-                job_to_update.last_user_id = last_user_id
-                job_to_update.success_count = success_count
-                job_to_update.fail_count = fail_count
-                await session.commit()
-
+            job.status = BroadcastStatus.IN_PROGRESS
+            try:
+                await bot.copy_message(chat_id=recipient.telegram_id, from_chat_id=job.from_chat_id,
+                                       message_id=job.message_id)
+            except TelegramRetryAfter as exc:
+                delay = exc.retry_after
+            except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                logger.info("Broadcast %s recipient %s: %s", job_id, recipient.id, exc)
+                job.fail_count += 1
+                job.last_user_id = recipient.id
+                delay = 0.05
+            except TelegramAPIError as exc:
+                logger.warning("Broadcast %s temporarily interrupted: %s", job_id, exc)
+                delay = 5
+            else:
+                job.success_count += 1
+                job.last_user_id = recipient.id
+                delay = 0.05
+            await session.commit()
+        await asyncio.sleep(delay)
     # ارسال گزارش نهایی به ادمین
     try:
         await bot.send_message(
@@ -132,6 +99,19 @@ async def run_resumable_broadcast(
         )
     except Exception as exc:
         logger.error("Failed to send broadcast summary to admin %s: %s", admin_id, exc)
+
+
+def start_broadcast_worker(bot, session_maker, job_id):
+    task = asyncio.create_task(run_resumable_broadcast(bot, session_maker, job_id))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def stop_broadcast_workers() -> None:
+    tasks = tuple(_tasks)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def resume_unfinished_broadcasts(
@@ -151,7 +131,7 @@ async def resume_unfinished_broadcasts(
 
     for j_id in pending_jobs:
         logger.info("Resuming unfinished broadcast job #%s", j_id)
-        asyncio.create_task(run_resumable_broadcast(bot, session_maker, j_id))
+        start_broadcast_worker(bot, session_maker, j_id)
 
 
 # ── Handlers ──────────────────────────────────────────────────────────────────
@@ -237,21 +217,24 @@ async def confirm_broadcast(
     from_chat_id = data.get("from_chat_id")
     msg_id = data.get("message_id")
 
-    await state.clear()
-
-    # ساخت جاب جدید در دیتابیس
-    new_job = BroadcastJob(
-        admin_id=callback.from_user.id,
-        from_chat_id=from_chat_id,
-        message_id=msg_id,
-        status=BroadcastStatus.PENDING,
+    if from_chat_id is None or msg_id is None:
+        return
+    job_id = await session.scalar(
+        insert(BroadcastJob).values(
+            admin_id=callback.from_user.id, from_chat_id=from_chat_id,
+            message_id=msg_id, status=BroadcastStatus.PENDING,
+        ).on_conflict_do_nothing(index_elements=["from_chat_id", "message_id"])
+        .returning(BroadcastJob.id)
     )
-    session.add(new_job)
     await session.commit()
+    await state.clear()
+    if job_id is None:
+        return
+    start_broadcast_worker(bot, session_maker, job_id)
 
     user_count = (
         await session.execute(
-            select(func.count(User.id)).where(User.is_banned.is_(False))
+            select(func.count(User.id)).where(User.is_active.is_(True), User.is_banned.is_(False))
         )
     ).scalar() or 0
 
@@ -262,15 +245,6 @@ async def confirm_broadcast(
             f"حتی در صورت ریستارت سرور، روند ارسال حفظ خواهد شد.",
             parse_mode="HTML",
         )
-
-    asyncio.create_task(
-        run_resumable_broadcast(
-            bot=bot,
-            session_maker=session_maker,
-            job_id=new_job.id,
-        )
-    )
-
 
 @broadcast_router.callback_query(F.data.in_({"broadcast:cancel", "broadcast_cancel"}))
 async def cancel_broadcast(callback: CallbackQuery, state: FSMContext) -> None:

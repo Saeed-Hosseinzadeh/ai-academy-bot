@@ -6,15 +6,15 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Iterable
+from typing import Any
 from core.config import settings
 import aiohttp
-from sqlalchemy import Select, and_, or_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import selectinload
+from services.payment_settlement import settle_invoice, notify_delivery, deliver_inventory
 
-from database.models import Invoice, InvoiceStatus, License, PaymentMethod, Product, User
+from database.models import DiscountCode, Invoice, InvoiceStatus, Order, OrderStatus, PaymentMethod
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,9 @@ class TronWorker:
         request_timeout_seconds: int = 20,
         max_network_retries: int = 4,
         min_confirmations: int = 1,
+        bot=None,
     ) -> None:
+        self.bot = bot
         self.session_factory = session_factory
         self.tron_api_key = tron_api_key
         self.usdt_contract_address = usdt_contract_address.strip()
@@ -89,7 +91,9 @@ class TronWorker:
             try:
                 while not self._stop_event.is_set():
                     try:
-                        await self.process_pending_invoices()
+                        await self.retry_pending_delivery()
+                        if self.merchant_wallet_address:
+                            await self.process_pending_invoices()
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -132,6 +136,7 @@ class TronWorker:
         params = {
             "limit": str(limit),
             "only_confirmed": "true",
+            "only_to": "true",
             "order_by": "block_timestamp,desc",
             "min_timestamp": str(min_timestamp_ms),
             "contract_address": self.usdt_contract_address,
@@ -142,8 +147,18 @@ class TronWorker:
             f"{self.merchant_wallet_address}/transactions/trc20"
         )
 
-        raw_payload = await self._request_json_with_retry("GET", url, params=params)
-        transfers_data = raw_payload.get("data", [])
+        transfers_data = []
+        seen = set()
+        while True:
+            page = await self._request_json_with_retry("GET", url, params=params)
+            transfers_data.extend(page["data"])
+            cursor = page.get("meta", {}).get("fingerprint")
+            if not cursor:
+                break
+            if cursor in seen:
+                raise TronAPIError("Repeated TronGrid pagination cursor")
+            seen.add(cursor)
+            params["fingerprint"] = cursor
 
         transfers: list[TronTransfer] = []
         for item in transfers_data:
@@ -196,317 +211,80 @@ class TronWorker:
     # ------------------------------------------------------------------
     # Invoice processing
     # ------------------------------------------------------------------
-    async def process_pending_invoices(self) -> None:
-        now = datetime.now(timezone.utc)
-        min_timestamp = now - timedelta(minutes=self.invoice_ttl_minutes + 15)
-
-        transfers = await self.get_recent_transfers(min_timestamp=min_timestamp)
-
-        # Build a lookup keyed by destination wallet address.
-        # FIXED: do NOT map by txid when querying by deposit address — a
-        # deposit address may legitimately receive several transfers, and the
-        # same wallet maps to many potential invoices. Mapping by to_address
-        # keeps the lookup structure aligned with how invoices are matched.
-        transfers_by_deposit_address: dict[str, list[TronTransfer]] = {}
-        for transfer in transfers:
-            transfers_by_deposit_address.setdefault(transfer.to_address, []).append(transfer)
-
+    async def retry_pending_delivery(self) -> None:
         async with self.session_factory() as session:
-            expired_count = await self._expire_old_pending_invoices(session=session, now=now)
-            if expired_count:
-                logger.info("Expired old invoices | count=%s", expired_count)
-
-        processed_count = 0
-
-        # Process one invoice at a time; each iteration opens its own session
-        # so row locks are held for the full process-and-commit lifecycle.
-        while True:
+            ids = list(await session.scalars(select(Order.invoice_id).join(Invoice).where(
+                Invoice.status == InvoiceStatus.PAID,
+                Order.status == OrderStatus.PROCESSING,
+            ).distinct()))
+        for invoice_id in ids:
             async with self.session_factory() as session:
-                invoice = await self._lock_next_pending_invoice(session=session, now=now)
+                invoice = await session.scalar(select(Invoice).where(
+                    Invoice.id == invoice_id,
+                ).with_for_update(skip_locked=True))
                 if invoice is None:
-                    break
+                    continue
+                keys = await deliver_inventory(session, invoice)
+                await session.commit()
+        if self.bot:
+            async with self.session_factory() as session:
+                due = (await session.execute(select(Invoice.id, Invoice.telegram_id).where(
+                    Invoice.delivery_due_at <= datetime.now(timezone.utc)
+                ).order_by(Invoice.delivery_due_at).limit(100))).all()
+                for invoice_id, telegram_id in due:
+                    await notify_delivery(session, invoice_id, lambda text: self.bot.send_message(
+                        telegram_id, text, parse_mode="HTML"))
 
-                try:
-                    changed = await self._process_locked_invoice(
-                        session=session,
-                        invoice=invoice,
-                        transfers_by_deposit_address=transfers_by_deposit_address,
-                        now=now,
-                    )
-                    if changed:
-                        processed_count += 1
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("Failed processing invoice | invoice_id=%s", invoice.id)
-                    await session.rollback()
-
-        logger.info("Finished TRON invoice processing cycle | processed=%s", processed_count)
-
-    async def _process_locked_invoice(
-        self,
-        *,
-        session: AsyncSession,
-        invoice: Invoice,
-        transfers_by_deposit_address: dict[str, list[TronTransfer]],
-        now: datetime,
-    ) -> bool:
-        logger.info(
-            "Processing locked invoice | invoice_id=%s | user=%s | amount_usdt=%s | status=%s",
-            invoice.id,
-            invoice.telegram_id,
-            invoice.amount_usdt,
-            invoice.status,
-        )
-
-        if invoice.payment_method != PaymentMethod.USDT.value:
-            logger.warning(
-                "Skipping non-USDT invoice in TRON worker | invoice_id=%s | payment_method=%s",
-                invoice.id,
-                invoice.payment_method,
-            )
-            return False
-
-        if invoice.status != InvoiceStatus.PENDING.value:
-            logger.debug(
-                "Skipping invoice with non-pending status | invoice_id=%s | status=%s",
-                invoice.id,
-                invoice.status,
-            )
-            return False
-
-        if self._is_invoice_expired(invoice=invoice, now=now):
-            invoice.status = InvoiceStatus.EXPIRED.value
-            await session.commit()
-            logger.info("Invoice expired during processing | invoice_id=%s", invoice.id)
-            return True
-
-        # FIXED MAPPING: look up transfers by the invoice's deposit address.
-        matched_transfer = self._find_matching_transfer_for_invoice(
-            invoice=invoice,
-            transfers=transfers_by_deposit_address.get(invoice.deposit_address, []),
-        )
-
-        if matched_transfer is None:
-            logger.debug(
-                "No matching TRON transfer for invoice | invoice_id=%s | deposit_address=%s",
-                invoice.id,
-                invoice.deposit_address,
-            )
-            return False
-
-        # Guard against a transfer already applied to another paid invoice.
-        duplicate_tx_stmt = select(Invoice.id).where(
-            and_(
-                Invoice.txid == matched_transfer.txid,
-                Invoice.id != invoice.id,
-                Invoice.status == InvoiceStatus.PAID.value,
-            )
-        )
-        duplicate_paid_invoice_id = await session.scalar(duplicate_tx_stmt)
-        if duplicate_paid_invoice_id is not None:
-            invoice.status = InvoiceStatus.PENDING_SUPPORT.value
-            await session.commit()
-            logger.warning(
-                "Duplicate TxID detected against another paid invoice | "
-                "invoice_id=%s | conflicting_invoice_id=%s | txid=%s",
-                invoice.id,
-                duplicate_paid_invoice_id,
-                matched_transfer.txid,
-            )
-            return True
-
-        invoice.amount_paid_usdt = matched_transfer.amount_usdt
-        invoice.txid = matched_transfer.txid
-        invoice.paid_at = matched_transfer.block_timestamp
-        invoice.status = InvoiceStatus.PAID.value
-
-        license_row = await self._allocate_license_for_invoice(
-            session=session,
-            invoice=invoice,
-            now=now,
-        )
-
-        if license_row is None:
-            invoice.status = InvoiceStatus.PENDING_SUPPORT.value
-            await session.commit()
-            logger.error(
-                "Invoice paid but no license available; moved to support | "
-                "invoice_id=%s | txid=%s",
-                invoice.id,
-                matched_transfer.txid,
-            )
-            return True
-
-        try:
-            await session.commit()
-        except IntegrityError:
-            await session.rollback()
-            logger.exception(
-                "IntegrityError while committing paid invoice | invoice_id=%s | txid=%s",
-                invoice.id,
-                matched_transfer.txid,
-            )
-            raise
-
-        logger.info(
-            "Invoice marked as paid and license allocated | "
-            "invoice_id=%s | txid=%s | license_id=%s",
-            invoice.id,
-            matched_transfer.txid,
-            license_row.id,
-        )
-        return True
-
-    async def _allocate_license_for_invoice(
-        self,
-        *,
-        session: AsyncSession,
-        invoice: Invoice,
-        now: datetime,
-    ) -> License | None:
-        stmt: Select[tuple[License]] = (
-            select(License)
-            .where(
-                and_(
-                    License.product_id == invoice.product_id,
-                    License.is_used.is_(False),
-                )
-            )
-            .order_by(License.id.asc())
-            .with_for_update(skip_locked=True)
-            .limit(1)
-        )
-        result = await session.execute(stmt)
-        license_row = result.scalar_one_or_none()
-
-        if license_row is None:
-            logger.warning(
-                "No free license found for product | invoice_id=%s | product_id=%s",
-                invoice.id,
-                invoice.product_id,
-            )
-            return None
-
-        license_row.is_used = True
-        license_row.used_by_telegram_id = invoice.telegram_id
-        license_row.sold_at = now
-
-        logger.info(
-            "Allocated license to invoice | invoice_id=%s | license_id=%s | product_id=%s",
-            invoice.id,
-            license_row.id,
-            invoice.product_id,
-        )
-        return license_row
-
-    async def _lock_next_pending_invoice(
-        self,
-        *,
-        session: AsyncSession,
-        now: datetime,
-    ) -> Invoice | None:
-        stmt: Select[tuple[Invoice]] = (
-            select(Invoice)
-            .options(
-                selectinload(Invoice.user),
-                selectinload(Invoice.orders),
-            )
-            .where(
-                and_(
-                    Invoice.status == InvoiceStatus.PENDING.value,
-                    Invoice.payment_method == PaymentMethod.USDT.value,
-                    # Invoice.deposit_address.is_not(None),
-                    or_(Invoice.paid_at.is_(None), Invoice.paid_at <= now),
-                )
-            )
-            .order_by(Invoice.created_at.asc(), Invoice.id.asc())
-            .with_for_update(skip_locked=True)
-            .limit(1)
-        )
-
-        result = await session.execute(stmt)
-        invoice = result.scalar_one_or_none()
-
-        if invoice is not None:
-            logger.debug(
-                "Locked pending invoice | invoice_id=%s | telegram_id=%s",
-                invoice.id,
-                invoice.telegram_id,
-            )
-        return invoice
-
-    async def _expire_old_pending_invoices(
-        self,
-        *,
-        session: AsyncSession,
-        now: datetime,
-    ) -> int:
-        threshold = now - timedelta(minutes=self.invoice_ttl_minutes)
-        stmt = (
-            update(Invoice)
-            .where(
-                and_(
-                    Invoice.status == InvoiceStatus.PENDING.value,
-                    Invoice.payment_method == PaymentMethod.USDT.value,
-                    Invoice.created_at < threshold,
-                )
-            )
-            .values(status=InvoiceStatus.EXPIRED.value)
-        )
-        result = await session.execute(stmt)
-        await session.commit()
-        return int(result.rowcount or 0)
-
-    def _find_matching_transfer_for_invoice(
-        self,
-        *,
-        invoice: Invoice,
-        transfers: Iterable[TronTransfer],
-    ) -> TronTransfer | None:
-        """Find the transfer that satisfies this invoice.
-
-        Priority:
-          1. Exact txid match (if the invoice already carries a txid).
-          2. Single exact amount match within the invoice validity window.
-        Returns None when zero or multiple candidates exist.
-        """
-        invoice_amount = self._to_decimal(invoice.amount_usdt)
-        invoice_created_at = self._ensure_aware(invoice.created_at)
-        invoice_expires_at = invoice_created_at + timedelta(minutes=self.invoice_ttl_minutes)
-
-        if invoice.txid:
-            for transfer in transfers:
-                if transfer.txid == invoice.txid:
-                    return transfer
-
-        exact_matches: list[TronTransfer] = []
+    async def process_pending_invoices(self) -> None:
+        # Legacy checkouts have no unique amount reservation. Leave them for
+        # manual reconciliation, even if someone submits a matching public txid.
+        async with self.session_factory() as session:
+            pending = (await session.execute(select(Invoice.id, Invoice.created_at).where(
+                Invoice.payment_method == PaymentMethod.CRYPTO,
+                Invoice.status == InvoiceStatus.PENDING,
+                Invoice.deposit_address == self.merchant_wallet_address,
+            ).order_by(Invoice.id))).all()
+        if not pending:
+            return
+        transfers = await self.get_recent_transfers(min_timestamp=self._ensure_aware(min(row.created_at for row in pending)))
+        by_amount = {}
         for transfer in transfers:
-            if transfer.amount_usdt != invoice_amount:
-                continue
-            if transfer.block_timestamp < invoice_created_at:
-                continue
-            if transfer.block_timestamp > invoice_expires_at:
-                continue
-            exact_matches.append(transfer)
+            by_amount.setdefault(transfer.amount_usdt, []).append(transfer)
 
-        if len(exact_matches) == 1:
-            return exact_matches[0]
+        for invoice_id, _ in pending:
+            async with self.session_factory() as session:
+                invoice = await session.scalar(select(Invoice).where(
+                    Invoice.id == invoice_id, Invoice.status == InvoiceStatus.PENDING,
+                ).with_for_update(skip_locked=True))
+                if invoice is None:
+                    continue
+                created = self._ensure_aware(invoice.created_at)
+                deadline = created + timedelta(minutes=self.invoice_ttl_minutes)
+                match = next((t for t in by_amount.get(invoice.amount_usdt, ())
+                              if t.confirmed and t.to_address == invoice.deposit_address
+                              and created <= t.block_timestamp <= deadline), None)
+                if match is None:
+                    if datetime.now(timezone.utc) > deadline + timedelta(minutes=30):
+                        invoice.status = InvoiceStatus.EXPIRED
+                        await session.execute(update(Order).where(Order.invoice_id == invoice.id).values(status=OrderStatus.CANCELLED))
+                        if invoice.discount_code_id:
+                            await session.execute(update(DiscountCode).where(
+                                DiscountCode.id == invoice.discount_code_id, DiscountCode.used_count > 0,
+                            ).values(used_count=DiscountCode.used_count - 1))
+                        await session.commit()
+                    continue
+                invoice.tx_hash = match.txid.lower()
+                try:
+                    keys = await settle_invoice(session, invoice)
+                    await session.commit()
+                except IntegrityError:
+                    await session.rollback()
+                    logger.exception("Transaction reference conflict for invoice %s", invoice_id)
+                    continue
+                if self.bot:
+                    await notify_delivery(session, invoice.id, lambda text: self.bot.send_message(
+                        invoice.telegram_id, text, parse_mode="HTML"))
 
-        if len(exact_matches) > 1:
-            logger.warning(
-                "Multiple matching transfers found for invoice; manual review needed | "
-                "invoice_id=%s | txids=%s",
-                invoice.id,
-                [item.txid for item in exact_matches],
-            )
-            return None
-
-        return None
-
-    # ------------------------------------------------------------------
-    # HTTP + helpers
-    # ------------------------------------------------------------------
     async def _request_json_with_retry(
         self,
         method: str,
@@ -590,9 +368,12 @@ class TronWorker:
         if dt.tzinfo is None:
             return dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
-async def run_tron_worker(session_factory):
+
+
+async def run_tron_worker(session_factory, bot=None):
     worker = TronWorker(
         session_factory=session_factory,
+        bot=bot,
         tron_api_key=getattr(settings, "TRON_API_KEY", None),
         # در صورت عدم وجود در تنظیمات، آدرس رسمی کانترکت USDT شبکه ترون قرار داده می‌شود
         usdt_contract_address=getattr(settings, "USDT_CONTRACT_ADDRESS", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"),

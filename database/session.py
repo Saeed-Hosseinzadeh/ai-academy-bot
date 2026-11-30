@@ -29,8 +29,7 @@ def build_engine(database_url: str, echo: bool = False) -> AsyncEngine:
         database_url,
         echo=echo,
         pool_pre_ping=True,
-        pool_size=10,
-        max_overflow=20,
+        **({} if database_url.startswith("sqlite") else {"pool_size": 10, "max_overflow": 20}),
         pool_recycle=1800,
     )
 

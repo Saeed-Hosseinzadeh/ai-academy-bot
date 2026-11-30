@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 from aiogram import F, Router
@@ -25,7 +25,8 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from services.payment_settlement import notify_delivery, settle_invoice
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.keyboards.reply import get_main_menu
@@ -149,7 +150,7 @@ class PaymentState(StatesGroup):
 # Internal constants
 # ---------------------------------------------------------------------------
 
-USDT_TRC20_ADDRESS = getattr(settings, "TRON_WALLET_ADDRESS", "YOUR_USDT_TRC20_WALLET_ADDRESS")
+USDT_TRC20_ADDRESS = getattr(settings, "TRON_WALLET_ADDRESS", "")
 
 
 # ---------------------------------------------------------------------------
@@ -208,11 +209,11 @@ async def _consume_discount_atomic(
     result = await session.execute(lock_stmt)
     discount: DiscountCode | None = result.scalar_one_or_none()
 
-    if discount is None:
+    if discount is None or not discount.is_active:
         logger.warning("_consume_discount_atomic: discount id=%s not found", discount_id)
         return False
 
-    if discount.expires_at and discount.expires_at < datetime.now(timezone.utc):
+    if discount.expires_at and discount.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
         return False
 
     if discount.max_usage is not None and discount.used_count >= discount.max_usage:
@@ -250,15 +251,15 @@ async def _create_pending_invoice(
         raise ValueError("Critical Error: Product ID is missing. Cannot create invoice.")
 
     if payment_method == PaymentMethod.CRYPTO:
-        calc_amount_usdt = float(amount_usdt) if amount_usdt is not None else float(amount)
-        calc_amount_irr = float(amount_irr) if amount_irr is not None else None
+        calc_amount_usdt = amount_usdt if amount_usdt is not None else amount
+        calc_amount_irr = amount_irr if amount_irr is not None else None
     else:
-        calc_amount_irr = float(amount_irr) if amount_irr is not None else float(amount)
-        calc_amount_usdt = float(amount_usdt) if amount_usdt is not None else None
+        calc_amount_irr = amount_irr if amount_irr is not None else amount
+        calc_amount_usdt = amount_usdt if amount_usdt is not None else None
 
     invoice = Invoice(
         telegram_id=telegram_id,
-        amount=float(amount),
+        amount=amount,
         amount_irr=calc_amount_irr,
         amount_usdt=calc_amount_usdt,
         status=InvoiceStatus.PENDING,
@@ -273,13 +274,14 @@ async def _create_pending_invoice(
     order = Order(
         status=OrderStatus.PENDING,
         quantity=1,
-        unit_price=float(amount),
-        total_price=float(amount),
+        unit_price=amount,
+        total_price=amount,
         user_id=user.id if user else None,
         product_id=product.id,
         invoice_id=invoice.id,
     )
     session.add(order)
+    await session.flush()
     return invoice
 
 
@@ -307,7 +309,7 @@ async def handle_pay_zibal(
     data = await state.get_data()
     state_product_id = data.get("product_id")
 
-    if state_product_id and int(state_product_id) != callback_product_id:
+    if state_product_id != callback_product_id:
         await callback.answer("❌ این فاکتور منقضی شده است. لطفاً دوباره تلاش کنید.", show_alert=True)
         await state.clear()
         await callback.message.delete()
@@ -322,6 +324,10 @@ async def handle_pay_zibal(
     price_irr, _ = await _get_fsm_prices(state, product)
     discount_id: int | None = data.get("applied_discount_id")
     user = await _resolve_user(callback.from_user.id, session)
+
+    if user is None:
+        await callback.answer("لطفاً ابتدا /start را ارسال کنید.", show_alert=True)
+        return
 
     if discount_id:
         consumed = await _consume_discount_atomic(discount_id, session)
@@ -372,6 +378,9 @@ async def handle_pay_zibal(
         await callback.message.edit_text(f"❌ خطا در اتصال به درگاه پرداخت: {url_or_msg}")
         return
 
+    invoice.tx_hash = url_or_msg.rsplit("/", 1)[-1]
+    await session.commit()
+
     text = (
         f"💳 <b>پرداخت آنلاین (زیبال)</b>\n\n"
         f"📦 <b>محصول:</b> {product.title}\n"
@@ -410,7 +419,7 @@ async def handle_pay_usdt(
     data = await state.get_data()
     state_product_id = data.get("product_id")
 
-    if state_product_id and int(state_product_id) != callback_product_id:
+    if state_product_id != callback_product_id:
         await callback.answer("❌ این فاکتور منقضی شده است. لطفاً دوباره تلاش کنید.", show_alert=True)
         await state.clear()
         await callback.message.delete()
@@ -422,9 +431,16 @@ async def handle_pay_usdt(
         await state.clear()
         return
 
-    _, price_usdt = await _get_fsm_prices(state, product)
+    price_irr, price_usdt = await _get_fsm_prices(state, product)
+    if not USDT_TRC20_ADDRESS or price_usdt <= 0:
+        await callback.answer("پرداخت تتری برای این محصول فعال نیست.", show_alert=True)
+        return
     discount_id: int | None = data.get("applied_discount_id")
     user = await _resolve_user(callback.from_user.id, session)
+
+    if user is None:
+        await callback.answer("لطفاً ابتدا /start را ارسال کنید.", show_alert=True)
+        return
 
     if discount_id:
         consumed = await _consume_discount_atomic(discount_id, session)
@@ -438,15 +454,36 @@ async def handle_pay_usdt(
             return
 
     try:
+        # Serialize amount assignment for this shared receiving wallet.
+        if session.get_bind().dialect.name == "postgresql":
+            await session.execute(select(func.pg_advisory_xact_lock(9523184)))
+        else:
+            # SQLite serializes writes at the database level.
+            await session.execute(update(Product).where(Product.id == product.id).values(id=Product.id))
+        recent = await session.scalars(select(Invoice.amount_usdt).where(
+            Invoice.deposit_address == USDT_TRC20_ADDRESS,
+            Invoice.created_at >= datetime.now(timezone.utc) - timedelta(minutes=90),
+            Invoice.amount_usdt.between(price_usdt, price_usdt + Decimal(".0099")),
+        ))
+        used = set(recent)
+        payable = next((price_usdt + Decimal(i) / 10000 for i in range(1, 100)
+                        if price_usdt + Decimal(i) / 10000 not in used), None)
+        if payable is None:
+            await session.rollback()
+            await callback.answer("ظرفیت پرداخت تکمیل است. لطفاً بعداً تلاش کنید.", show_alert=True)
+            return
+        price_usdt = payable
         invoice = await _create_pending_invoice(
             user=user,
             telegram_id=callback.from_user.id,
             product=product,
+            amount_irr=price_irr,
             amount=price_usdt,
             payment_method=PaymentMethod.CRYPTO,
             discount_id=discount_id,
             session=session,
         )
+        invoice.deposit_address = USDT_TRC20_ADDRESS
         await session.commit()
     except Exception as e:
         await session.rollback()
@@ -459,7 +496,7 @@ async def handle_pay_usdt(
         pending_product_id=callback_product_id,
         pending_payment_method="usdt",
     )
-    await state.set_state(PaymentState.awaiting_usdt_tx)
+    await state.set_state(None)
 
     text = (
         f"🪙 <b>پرداخت با تتر (TRC-20)</b>\n\n"
@@ -467,8 +504,9 @@ async def handle_pay_usdt(
         f"💵 <b>مبلغ قابل پرداخت:</b> {price_usdt} USDT\n\n"
         f"🔗 <b>آدرس کیف پول (TRC-20):</b>\n"
         f"<code>{USDT_TRC20_ADDRESS}</code>\n\n"
+        f"⏳ تا ۴۵ دقیقه دقیقاً همین مبلغ را ارسال کنید؛ چهار رقم اعشار برای شناسایی فاکتور ضروری است.\n"
         f"⚠️ فقط شبکه <b>TRON (TRC-20)</b> را انتخاب کنید.\n"
-        f"پس از ارسال، <b>هش تراکنش (TxID)</b> را اینجا ارسال کنید."
+        f"پرداخت به‌صورت خودکار بررسی می‌شود."
     )
     await callback.message.edit_text(
         text,
@@ -499,6 +537,10 @@ async def handle_pay_wallet(
         await callback.answer("❌ شناسه محصول نامعتبر است", show_alert=True)
         return
 
+    if (await state.get_data()).get("product_id") != callback_product_id:
+        await callback.answer("لطفاً محصول را دوباره انتخاب کنید.", show_alert=True)
+        return
+
     product = await _resolve_product(callback_product_id, session)
     if not product:
         await callback.answer("❌ محصول یافت نشد یا غیرفعال است", show_alert=True)
@@ -508,7 +550,7 @@ async def handle_pay_wallet(
     stmt = (
         select(User)
         .where(User.telegram_id == callback.from_user.id)
-        .with_for_update()
+        .with_for_update().execution_options(populate_existing=True)
     )
     user = (await session.execute(stmt)).scalar_one_or_none()
 
@@ -517,7 +559,7 @@ async def handle_pay_wallet(
         return
 
     price_irr, _ = await _get_fsm_prices(state, product)
-    wallet_balance = Decimal(str(user.wallet_balance)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    wallet_balance = Decimal(str(user.wallet_balance))
 
     if wallet_balance < price_irr:
         shortage = price_irr - wallet_balance
@@ -557,13 +599,9 @@ async def handle_pay_wallet(
             session=session,
         )
 
-        user.wallet_balance = float(wallet_balance - price_irr)
-        invoice.status = InvoiceStatus.PAID
-        invoice.paid_at = datetime.now(timezone.utc)
-
-        for order in invoice.orders:
-            order.status = OrderStatus.COMPLETED
-
+        invoice.tx_hash = f"wallet:{callback.from_user.id}:{callback.message.message_id}"
+        user.wallet_balance -= price_irr
+        keys = await settle_invoice(session, invoice)
         await session.commit()
     except Exception as e:
         await session.rollback()
@@ -581,10 +619,8 @@ async def handle_pay_wallet(
         f"موجودی جدید کیف پول شما: {int(Decimal(str(user.wallet_balance))):,} تومان",
         parse_mode="HTML",
     )
-    await callback.message.answer(
-        "سفارش شما ثبت شد و لایسنس/محصول به زودی برای شما ارسال می‌گردد.",
-        reply_markup=get_main_menu()
-    )
+    await notify_delivery(session, invoice.id, lambda text: callback.message.answer(
+        text, parse_mode="HTML", reply_markup=get_main_menu()))
     await callback.answer("✅ پرداخت موفق", show_alert=False)
 
 
@@ -607,7 +643,7 @@ async def receive_usdt_txhash(
         await message.answer("❌ لطفاً هش تراکنش را ارسال کنید.")
         return
 
-    clean_hash = tx_hash.lstrip("0x")
+    clean_hash = tx_hash.lower().removeprefix("0x")
     if len(clean_hash) != 64 or not all(c in "0123456789abcdefABCDEF" for c in clean_hash):
         await message.answer(
             "❌ هش تراکنش معتبر به نظر نمی‌رسد.\n"
@@ -624,8 +660,8 @@ async def receive_usdt_txhash(
         )
         return
 
-    invoice = await session.get(Invoice, invoice_id)
-    if not invoice or invoice.status != InvoiceStatus.PENDING:
+    invoice = await session.get(Invoice, invoice_id, with_for_update=True)
+    if not invoice or invoice.telegram_id != message.from_user.id or invoice.payment_method != PaymentMethod.CRYPTO or invoice.status != InvoiceStatus.PENDING:
         await state.clear()
         await message.answer(
             "❌ فاکتور یافت نشد یا قبلاً پردازش شده است.",
@@ -633,17 +669,9 @@ async def receive_usdt_txhash(
         )
         return
 
-    invoice.tx_hash = clean_hash
-    await session.commit()
     await state.clear()
-
     await message.answer(
-        f"✅ <b>هش تراکنش دریافت شد.</b>\n\n"
-        f"🧾 <b>شماره فاکتور:</b> <code>{invoice.id}</code>\n"
-        f"🔗 <b>TxID:</b> <code>{clean_hash}</code>\n\n"
-        f"تراکنش شما در صف بررسی قرار گرفت. پس از تأیید اتوماتیک یا "
-        f"دستی، سفارش فعال می‌شود.",
-        parse_mode="HTML",
+        f"فاکتور {invoice.id} در انتظار تأیید خودکار شبکه است. هش ارسالی را برای پیگیری نزد خود نگه دارید.",
         reply_markup=get_main_menu(),
     )
 
@@ -669,7 +697,7 @@ async def handle_confirm_payment_tap(
 
     method = parts[2]
 
-    if method == "usdt":
+    if method == "usdt" and str((await state.get_data()).get("pending_invoice_id")) == parts[1]:
         prompt = "📋 لطفاً <b>هش تراکنش (TxID)</b> را از کیف پول خود کپی و ارسال کنید:"
         await state.set_state(PaymentState.awaiting_usdt_tx)
         await callback.message.answer(prompt, parse_mode="HTML")
@@ -698,27 +726,13 @@ async def handle_cancel_invoice(
         await callback.answer("❌ شناسه فاکتور نامعتبر است", show_alert=True)
         return
 
-    invoice = await session.get(Invoice, invoice_id)
-    if invoice and invoice.telegram_id == callback.from_user.id:
-        if invoice.status == InvoiceStatus.PENDING:
-            invoice.status = InvoiceStatus.FAILED
-
-            if invoice.discount_code_id:
-                await session.execute(
-                    update(DiscountCode)
-                    .where(DiscountCode.id == invoice.discount_code_id)
-                    .values(used_count=DiscountCode.used_count - 1)
-                )
-
-            await session.commit()
-
+    invoice = await session.get(Invoice, invoice_id, with_for_update=True)
+    if not invoice or invoice.telegram_id != callback.from_user.id:
+        await callback.answer("فاکتور یافت نشد.", show_alert=True)
+        return
     await state.clear()
-    await callback.message.edit_text("❌ فرآیند پرداخت لغو شد.")
-    await callback.message.answer(
-        "هر زمان آماده بودید می‌توانید مجدداً اقدام به خرید کنید.",
-        reply_markup=get_main_menu(),
-    )
-    await callback.answer("لغو شد", show_alert=False)
+    await callback.answer("صفحه پرداخت بسته شد. پرداخت انجام‌شده همچنان بررسی می‌شود.", show_alert=True)
+    await callback.message.delete()
 
 
 # ---------------------------------------------------------------------------

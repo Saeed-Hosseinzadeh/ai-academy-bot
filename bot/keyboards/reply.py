@@ -15,6 +15,8 @@ def get_main_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
     builder.button(text="📝 مشاوره تخصصی")
     builder.button(text="🎫 پشتیبانی / تیکت")
 
+    builder.button(text="🌐 زبان")
+
     # Extra admin row
     if is_admin:
         builder.button(text="⚙️ پنل مدیریت")
@@ -22,10 +24,8 @@ def get_main_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
     else:
         builder.adjust(2, 2)
 
-    markup = builder.as_markup()
-    markup.resize_keyboard = True
-    markup.persistent = True
-    return markup
+    return builder.as_markup(resize_keyboard=True, is_persistent=True)
 
 
 get_main_menu = get_main_menu_keyboard
+

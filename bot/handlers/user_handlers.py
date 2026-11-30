@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from decimal import Decimal
 from typing import Any
 
@@ -43,6 +44,7 @@ async def cmd_start(
         session: AsyncSession,
         state: FSMContext,
         user: User | None = None,
+        new_registration: bool = False,
 ) -> None:
     """Handle /start, including referral deep-links and account creation."""
     await state.clear()
@@ -53,7 +55,7 @@ async def cmd_start(
         )
         user = result.scalar_one_or_none()
 
-    is_new_user = False
+    is_new_user = new_registration
     if user is None:
         ref_code = await get_unique_referral_code(session)
         user = User(
@@ -219,14 +221,6 @@ async def wallet_menu(
     )
 
 
-@router.message(F.text == "📝 مشاوره تخصصی")
-async def consultation_handler(message: Message) -> None:
-    """Handle consultation button."""
-    await message.answer(
-        "💡 جهت دریافت مشاوره تخصصی با پشتیبانی ما در ارتباط باشید."
-    )
-
-
 # ===========================================================================
 # Wallet Callbacks
 # ===========================================================================
@@ -333,14 +327,14 @@ async def withdrawal_amount_received(
             await message.answer("حساب شما یافت نشد. لطفاً /start بزنید.")
             return
 
-    raw = message.text.strip().replace(",", "").replace("،", "")
+    raw = (message.text or "").strip().replace(",", "").replace("،", "")
     try:
         amount = Decimal(raw)
     except Exception:
         await message.answer("مقدار واردشده معتبر نیست. لطفاً یک عدد به تومان وارد کنید:")
         return
 
-    if amount <= 0 or amount < MIN_WITHDRAWAL_AMOUNT:
+    if not amount.is_finite() or amount != amount.to_integral_value() or amount < MIN_WITHDRAWAL_AMOUNT:
         await message.answer(
             f"مبلغ برداشت باید حداقل {int(MIN_WITHDRAWAL_AMOUNT):,} تومان باشد."
         )
@@ -389,8 +383,8 @@ async def trc20_address_received(
         message: Message,
         state: FSMContext,
 ) -> None:
-    address = message.text.strip()
-    if not address or len(address) < 20:
+    address = (message.text or "").strip()
+    if not re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", address):
         await message.answer("آدرس TRC20 واردشده معتبر نیست. دوباره تلاش کنید:")
         return
 
@@ -415,10 +409,10 @@ async def sheba_number_received(
         message: Message,
         state: FSMContext,
 ) -> None:
-    sheba = message.text.strip().upper().replace(" ", "")
-    if not sheba.startswith("IR") or len(sheba) != 24:
+    sheba = (message.text or "").strip().upper().replace(" ", "")
+    if not re.fullmatch(r"IR[0-9]{24}", sheba) or int(sheba[4:] + "1827" + sheba[2:4]) % 97 != 1:
         await message.answer(
-            "شماره شبا معتبر نیست (باید با IR شروع شده و ۲۴ کاراکتر باشد):"
+            "شماره شبا معتبر نیست (باید با IR شروع شده و ۲۶ کاراکتر باشد):"
         )
         return
 
@@ -468,7 +462,7 @@ async def withdrawal_confirm(
     except Exception:
         amount = Decimal("0")
 
-    if amount <= 0:
+    if not amount.is_finite() or amount <= 0:
         await callback.answer("❌ مبلغ نامعتبر است.", show_alert=True)
         await state.clear()
         return
@@ -477,7 +471,7 @@ async def withdrawal_confirm(
     stmt = (
         select(User)
         .where(User.telegram_id == callback.from_user.id)
-        .with_for_update()
+        .with_for_update().execution_options(populate_existing=True)
     )
     user = (await session.execute(stmt)).scalar_one_or_none()
 
@@ -533,7 +527,7 @@ async def withdrawal_confirm(
     )
 
 
-@router.callback_query(F.data == "back_to_main")
+@router.callback_query(F.data.in_({"back_to_main", "goto:main_menu"}))
 async def back_to_main(
         callback: CallbackQuery,
         state: FSMContext,

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from html import escape
 import logging
 import re
 
@@ -89,7 +90,7 @@ async def cancel_action(callback: CallbackQuery, state: FSMContext) -> None:
 def _ticket_user_frame(db_user: User | None, tg_id: int) -> str:
     if db_user is not None:
         return (
-            f"👤 <b>کاربر:</b> {(db_user.full_name or '—')} "
+            f"👤 <b>کاربر:</b> {escape(db_user.full_name or '—')} "
             f"(<code>{db_user.telegram_id}</code>)\n"
             f"🏷 <b>آیدی:</b> @{db_user.username or 'ندارد'}\n"
             f"📞 <b>موبایل:</b> {db_user.phone or '—'}"
@@ -97,8 +98,9 @@ def _ticket_user_frame(db_user: User | None, tg_id: int) -> str:
     return f"👤 <b>کاربر:</b> <code>{tg_id}</code>"
 
 
+@router.message(F.text == "🎫 پشتیبانی / تیکت")
 @router.callback_query(F.data == "user_create_ticket")
-async def start_ticket_creation(callback: CallbackQuery, state: FSMContext) -> None:
+async def start_ticket_creation(event: Message | CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(TicketSG.entering_subject)
     text = (
@@ -106,9 +108,13 @@ async def start_ticket_creation(callback: CallbackQuery, state: FSMContext) -> N
         "لطفاً <b>موضوع تیکت</b> خود را ارسال کنید "
         "(بین ۳ تا ۱۰۰ کاراکتر):"
     )
-    if callback.message:
-        await callback.message.edit_text(text, reply_markup=get_cancel_inline_keyboard())
-    await callback.answer()
+    keyboard = get_cancel_inline_keyboard("cancel_action")
+    if isinstance(event, Message):
+        await event.answer(text, reply_markup=keyboard)
+    else:
+        if event.message:
+            await event.message.edit_text(text, reply_markup=keyboard)
+        await event.answer()
 
 
 @router.message(TicketSG.entering_subject, F.text)
@@ -117,17 +123,17 @@ async def process_ticket_subject(message: Message, state: FSMContext) -> None:
     if len(subject) < 3 or len(subject) > 100:
         await message.answer(
             "⚠️ موضوع تیکت باید بین ۳ تا ۱۰۰ کاراکتر باشد. لطفاً دوباره ارسال کنید:",
-            reply_markup=get_cancel_inline_keyboard(),
+            reply_markup=get_cancel_inline_keyboard("cancel_action"),
         )
         return
 
     await state.update_data(ticket_subject=subject)
     await state.set_state(TicketSG.entering_description)
     await message.answer(
-        f"📌 <b>موضوع:</b> {subject}\n\n"
+        f"📌 <b>موضوع:</b> {escape(subject)}\n\n"
         "حالا لطفاً <b>متن کامل پیام یا مشکل خود</b> را ارسال کنید "
         "(متن، عکس، فایل یا مستند):",
-        reply_markup=get_cancel_inline_keyboard(),
+        reply_markup=get_cancel_inline_keyboard("cancel_action"),
     )
 
 
@@ -181,8 +187,8 @@ async def process_ticket_description(
     admin_text = (
         f"📩 <b>تیکت پشتیبانی جدید</b> <code>#{ticket.id}</code>\n\n"
         f"{_ticket_user_frame(db_user, message.from_user.id)}\n"
-        f"📌 <b>موضوع:</b> {ticket.subject}\n"
-        f"💬 <b>متن پیام:</b>\n{user_text}"
+        f"📌 <b>موضوع:</b> {escape(ticket.subject)}\n"
+        f"💬 <b>متن پیام:</b>\n{escape(user_text)}"
     )
     admin_kb = _admin_reply_kb(ticket.id)
 
@@ -251,7 +257,7 @@ async def admin_reply_button(
         await callback.message.reply(
             f"✍️ لطفاً متن پاسخ به تیکت <code>#{ticket.id}</code> را ارسال کنید:\n"
             "برای لغو، دستور /cancel یا دکمه انصراف را بزنید.",
-            reply_markup=get_cancel_inline_keyboard(),
+            reply_markup=get_cancel_inline_keyboard("cancel_action"),
         )
     await callback.answer()
 
@@ -312,8 +318,8 @@ async def process_admin_reply_submission(
 
     user_notice = (
         f"📬 <b>پاسخ پشتیبانی به تیکت #{ticket.id}</b>\n\n"
-        f"📌 <b>موضوع:</b> {ticket.subject}\n"
-        f"💬 <b>پاسخ:</b>\n\n{reply_content}"
+        f"📌 <b>موضوع:</b> {escape(ticket.subject)}\n"
+        f"💬 <b>پاسخ:</b>\n\n{escape(reply_content)}"
     )
 
     # Notify the user; the resolve stays in DB even if the message fails.
@@ -339,16 +345,18 @@ async def process_admin_reply_submission(
 # ===========================================================================
 
 def _lead_summary(data: dict) -> str:
+    extra = ''.join(f'\n{escape(q)}: {escape(a)}' for q, a in zip(data.get('lead_prompts', []), data.get('lead_answers', [])))
     return (
-        f"👤 <b>نام کامل:</b> {data.get('lead_full_name', '—')}\n"
-        f"📞 <b>شماره تماس:</b> {data.get('lead_phone', '—')}\n"
-        f"💼 <b>موضوع / نیاز:</b> {data.get('lead_topic', '—')}\n"
-        f"🕐 <b>زمان پیشنهادی:</b> {data.get('lead_time', '—')}"
+        f"👤 <b>نام کامل:</b> {escape(data.get('lead_full_name', '—'))}\n"
+        f"📞 <b>شماره تماس:</b> {escape(data.get('lead_phone', '—'))}\n"
+        f"💼 <b>موضوع / نیاز:</b> {escape(data.get('lead_topic', '—'))}\n"
+        f"🕐 <b>زمان پیشنهادی:</b> {escape(data.get('lead_time', '—'))}{extra}"
     )
 
 
+@router.message(F.text == "📝 مشاوره تخصصی")
 @router.callback_query(F.data == "user_start_consultation")
-async def start_lead_form(callback: CallbackQuery, state: FSMContext) -> None:
+async def start_lead_form(event: Message | CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(LeadFormSG.entering_full_name)
     text = (
@@ -356,9 +364,13 @@ async def start_lead_form(callback: CallbackQuery, state: FSMContext) -> None:
         "برای هماهنگی مشاوره، ۴ مرحله کوتاه را پر کنید.\n\n"
         "➖ مرحله ۱ از ۴ — <b>نام و نام خانوادگی</b> خود را ارسال کنید:"
     )
-    if callback.message:
-        await callback.message.edit_text(text, reply_markup=get_cancel_inline_keyboard())
-    await callback.answer()
+    keyboard = get_cancel_inline_keyboard("cancel_action")
+    if isinstance(event, Message):
+        await event.answer(text, reply_markup=keyboard)
+    else:
+        if event.message:
+            await event.message.edit_text(text, reply_markup=keyboard)
+        await event.answer()
 
 
 @router.message(LeadFormSG.entering_full_name, F.text)
@@ -367,7 +379,7 @@ async def lead_full_name(message: Message, state: FSMContext) -> None:
     if len(name) < 3 or len(name) > 256:
         await message.answer(
             "⚠️ نام باید بین ۳ تا ۲۵۶ کاراکتر باشد. لطفاً دوباره ارسال کنید:",
-            reply_markup=get_cancel_inline_keyboard(),
+            reply_markup=get_cancel_inline_keyboard("cancel_action"),
         )
         return
     await state.update_data(lead_full_name=name)
@@ -375,7 +387,7 @@ async def lead_full_name(message: Message, state: FSMContext) -> None:
     await message.answer(
         "➖ مرحله ۲ از ۴ — <b>شماره تماس</b> خود را ارسال کنید\n"
         "(مثلاً 09121234567) یا از دکمه «اشتراک گذاری شماره تماس» استفاده کنید:",
-        reply_markup=get_cancel_inline_keyboard(),
+        reply_markup=get_cancel_inline_keyboard("cancel_action"),
     )
 
 
@@ -394,7 +406,7 @@ async def lead_phone_contact(message: Message, state: FSMContext) -> None:
     await message.answer(
         "➖ مرحله ۳ از ۴ — <b>موضوع مشاوره / نیاز</b> خود را بنویسید\n"
         "(مثلاً: مشاوره برای مسیر یادگیری، بازاریابی سایت فروشگاهی، تحلیل داده):",
-        reply_markup=get_cancel_inline_keyboard(),
+        reply_markup=get_cancel_inline_keyboard("cancel_action"),
     )
 
 
@@ -409,27 +421,33 @@ async def lead_phone_text(message: Message, state: FSMContext) -> None:
     except ValueError:
         await message.answer(
             "⚠️ شماره معتبر نیست. لطفاً شماره ایرانی (مثل 09121234567) را ارسال کنید:",
-            reply_markup=get_cancel_inline_keyboard(),
+            reply_markup=get_cancel_inline_keyboard("cancel_action"),
         )
         return
     await state.update_data(lead_phone=phone)
     await state.set_state(LeadFormSG.entering_work_or_goal)
     await message.answer(
         "➖ مرحله ۳ از ۴ — <b>موضوع مشاوره / نیاز</b> خود را بنویسید:",
-        reply_markup=get_cancel_inline_keyboard(),
+        reply_markup=get_cancel_inline_keyboard("cancel_action"),
     )
 
 
 @router.message(LeadFormSG.entering_work_or_goal, F.text)
-async def lead_topic(message: Message, state: FSMContext) -> None:
+async def lead_topic(message: Message, state: FSMContext, session: AsyncSession) -> None:
     topic = (message.text or "").strip()
     if len(topic) < 3 or len(topic) > 256:
         await message.answer(
             "⚠️ موضوع باید بین ۳ تا ۲۵۶ کاراکتر باشد. لطفاً دوباره ارسال کنید:",
-            reply_markup=get_cancel_inline_keyboard(),
+            reply_markup=get_cancel_inline_keyboard("cancel_action"),
         )
         return
+    from bot.handlers.lead_questions import begin
     await state.update_data(lead_topic=topic)
+    if not await begin(message, state, session, topic):
+        await prompt_lead_time(message, state)
+
+
+async def prompt_lead_time(message, state):
     await state.set_state(LeadFormSG.entering_preferred_time)
     await message.answer(
         "➖ مرحله ۴ از ۴ — <b>زمان مناسب</b> برای تماس را بگویید (اختیاری)\n"
@@ -438,7 +456,7 @@ async def lead_topic(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.callback_query(F.data == "lead_skip_time")
+@router.callback_query(LeadFormSG.entering_preferred_time, F.data == "lead_skip_time")
 async def lead_skip_time(callback: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(lead_time="—")
     await state.set_state(LeadFormSG.confirming_submission)
@@ -467,7 +485,7 @@ async def lead_preferred_time(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.callback_query(F.data == "lead_confirm")
+@router.callback_query(LeadFormSG.confirming_submission, F.data == "lead_confirm")
 async def lead_confirm(
     callback: CallbackQuery,
     state: FSMContext,
@@ -489,7 +507,7 @@ async def lead_confirm(
         full_name=data.get("lead_full_name", ""),
         phone=data.get("lead_phone"),
         topic=data.get("lead_topic"),
-        notes=data.get("lead_time"),
+        notes="\n".join([data.get("lead_time") or "—", *[f"{q}: {a}" for q, a in zip(data.get("lead_prompts", []), data.get("lead_answers", []))]]),
         status=LeadStatus.NEW,
         user_id=user_id,
     )
@@ -525,7 +543,7 @@ async def lead_edit(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message:
         await callback.message.edit_text(
             "✏️ مرحله ۱ از ۴ — نام و نام خانوادگی را دوباره ارسال کنید:",
-            reply_markup=get_cancel_inline_keyboard(),
+            reply_markup=get_cancel_inline_keyboard("cancel_action"),
         )
     await callback.answer()
 

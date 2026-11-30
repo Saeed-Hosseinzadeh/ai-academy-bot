@@ -18,6 +18,7 @@ def get_admin_main_kb() -> InlineKeyboardMarkup:
     builder.button(text="📞 درخواست‌های مشاوره", callback_data="admin_leads")
     builder.button(text="📤 درخواست‌های برداشت", callback_data="admin_withdrawals")
     builder.button(text="📢 ارسال پیام همگانی", callback_data="admin_broadcast")
+    builder.button(text="👤 مدیریت کاربر", callback_data="admin_manage_user")
 
     builder.adjust(2, 2, 2)
     return builder.as_markup()

@@ -79,15 +79,14 @@ class JoinLockMiddleware(BaseMiddleware):
             if member.status in ALLOWED_STATUSES:
                 return await handler(event, data)
         except TelegramAPIError as exc:
-            # Bot lacks permissions or channel is misconfigured.
-            # To avoid locking everyone out, fail open (let the update through).
+            # Membership could not be established.
             logger.warning(
                 "Channel membership check failed for user %s on %s: %s",
                 from_user.id,
                 channel,
                 exc,
             )
-            return await handler(event, data)
+            return await self._send_join_prompt(event, bot, channel)
 
         # Not a member -> show join prompt and block the handler. ------------
         logger.info(
@@ -127,7 +126,7 @@ class JoinLockMiddleware(BaseMiddleware):
             channel_url = f"https://t.me/{username}"
         else:
             # channel is a raw chat id (e.g. "-10012345"); no link possible.
-            channel_url = "https://t.me/"
+            channel_url = settings.CHANNEL_INVITE_URL or "https://t.me/"
 
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[

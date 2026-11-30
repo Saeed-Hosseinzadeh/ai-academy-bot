@@ -7,19 +7,21 @@ Wires middlewares, routers, background workers, and the optional Zibal webhook.
 
 import asyncio
 import logging
-import signal
 from contextlib import suppress
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.redis import RedisStorage
+from bot.localization import LanguageMiddleware, localize_request, router as language_router
 
 from core.config import settings
 from core.database import async_session_factory, close_db, init_db
 
 # ── Public / user routers ──────────────────────────────────────────────────
+from bot.handlers.lead_questions import router as questions_router
+from bot.handlers.catalog import router as catalog_router
 from bot.handlers.discount_handlers import router as discount_router
 from bot.handlers.payment_handlers import router as payment_router
 from bot.handlers.ticket_handlers import router as ticket_router
@@ -27,10 +29,7 @@ from bot.handlers.user_handlers import router as user_router
 
 # ── Admin routers ──────────────────────────────────────────────────────────
 from bot.handlers.admin_handlers import router as admin_router
-from bot.handlers.admin_broadcast import broadcast_router, resume_unfinished_broadcasts
-# نکته: اگر تابع فوق در فایل دیگری قرار دارد، خط بالا را مطابق نام فایل تغییر دهید (مثلاً):
-# from bot.handlers.admin_handlers_3 import resume_unfinished_broadcasts
-
+from bot.handlers.admin_broadcast import broadcast_router, resume_unfinished_broadcasts, stop_broadcast_workers
 from bot.handlers.admin_user_manage import router as user_manage_router
 
 # ── Middlewares ────────────────────────────────────────────────────────────
@@ -52,22 +51,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Configure Selective Proxy for Telegram API
-bot_session = AiohttpSession(proxy=settings.TELEGRAM_PROXY) if settings.TELEGRAM_PROXY else None
 
-bot = Bot(
-    token=settings.BOT_TOKEN,
-    session=bot_session,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-)
-dp = Dispatcher(storage=MemoryStorage())
+# Global instances
+bot: Bot | None = None
+storage = RedisStorage.from_url(settings.REDIS_URL)
+dp = Dispatcher(storage=storage, events_isolation=storage.create_isolation(), session_maker=async_session_factory)
 
 # Register Middlewares
-dp.update.outer_middleware(DbSessionMiddleware())
-dp.update.outer_middleware(BanCheckMiddleware())
-dp.update.outer_middleware(JoinLockMiddleware())
+for observer in (dp.message, dp.callback_query):
+    observer.outer_middleware(DbSessionMiddleware())
+    observer.outer_middleware(LanguageMiddleware())
+    observer.outer_middleware(BanCheckMiddleware())
+    observer.outer_middleware(JoinLockMiddleware())
+
+dp.message.filter(F.chat.type == "private")
+dp.callback_query.filter(F.message.chat.type == "private")
 
 # Register Routers
+dp.include_router(language_router)
+dp.include_router(questions_router)
+dp.include_router(catalog_router)
 dp.include_router(user_router)
 dp.include_router(payment_router)
 dp.include_router(discount_router)
@@ -83,20 +86,13 @@ _webhook_task: asyncio.Task | None = None
 
 
 async def on_startup() -> None:
-    global _tron_task, _expiry_task
+    global _tron_task, _expiry_task, bot
 
     await init_db()
     logger.info("Database initialized.")
 
-    # ادامه برودکست‌های نیمه‌کاره هنگام استارت ربات
-    try:
-        await resume_unfinished_broadcasts(bot, async_session_factory)
-        logger.info("Resumed unfinished broadcasts successfully.")
-    except Exception as e:
-        logger.error("Failed to resume unfinished broadcasts: %s", e)
-
     _tron_task = asyncio.create_task(
-        run_tron_worker(session_factory=async_session_factory),
+        run_tron_worker(session_factory=async_session_factory, bot=bot),
         name="tron_worker",
     )
     _expiry_task = asyncio.create_task(
@@ -104,10 +100,11 @@ async def on_startup() -> None:
         name="expiry_worker",
     )
 
+    await resume_unfinished_broadcasts(bot, async_session_factory)
     bot_info = await bot.get_me()
     logger.info("Bot started as @%s (id=%d)", bot_info.username, bot_info.id)
     if settings.TELEGRAM_PROXY:
-        logger.info("Telegram API is routing through proxy: %s", settings.TELEGRAM_PROXY)
+        logger.info("Telegram proxy enabled")
 
 
 async def on_shutdown() -> None:
@@ -123,11 +120,13 @@ async def on_shutdown() -> None:
                 await task
             logger.info("%s cancelled cleanly.", name)
 
+    await stop_broadcast_workers()
     await close_db()
     logger.info("Database connections closed.")
 
 
 async def _run_webhook_server() -> None:
+    global bot
     app = create_zibal_app(
         bot=bot,
         session_factory=async_session_factory,
@@ -149,29 +148,26 @@ async def _run_webhook_server() -> None:
 
 
 async def main() -> None:
-    global _webhook_task
+    global _webhook_task, bot
+
+    # استفاده از ساختار اختصاصی IPv4AiohttpSession
+    bot_session = AiohttpSession(proxy=settings.TELEGRAM_PROXY)
+
+    bot_session.middleware(localize_request)
+    bot = Bot(
+        token=settings.BOT_TOKEN,
+        session=bot_session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
 
     await on_startup()
     _webhook_task = asyncio.create_task(_run_webhook_server(), name="webhook_server")
 
-    loop = asyncio.get_running_loop()
-    stop_event = asyncio.Event()
-
-    def _handle_signal() -> None:
-        logger.info("Shutdown signal received.")
-        stop_event.set()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with suppress(NotImplementedError):
-            loop.add_signal_handler(sig, _handle_signal)
-
-    polling_task = asyncio.create_task(
-        dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types()),
-        name="polling",
-    )
-
+    polling_task = asyncio.create_task(dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types()))
     try:
-        await stop_event.wait()
+        done, _ = await asyncio.wait((polling_task, _webhook_task), return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
     finally:
         if not polling_task.done():
             polling_task.cancel()
