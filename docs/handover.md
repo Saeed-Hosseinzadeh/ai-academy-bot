@@ -16,7 +16,7 @@ On an isolated test instance, add a sample product and one dummy license as an a
 
 ## Project history
 
-The original workspace had no Git history. No dated artifact ties a specific feature to Mordad 1405. The [withdrawal migration](../alembic/versions/85af0b852bfe_add_withdrawal_requests_table.py) records September 18, 2026 (27 Shahrivar 1405) as its creation date. The first Git import was `f179069` on November 30, 2026. The migration date documents schema work; it does not establish a production launch date.
+Recovered Git history records entry-point and user-handler work on August 10–11, 2026 (Mordad 1405), followed by commits on September 18–20 (Shahrivar 1405). The original commit dates are preserved. The November 30 release and subsequent updates follow these milestones on main. A historical source archive was omitted from the public history.
 
 ## Release acceptance
 
