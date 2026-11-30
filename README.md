@@ -40,3 +40,7 @@ The stack uses Python, aiogram, PostgreSQL, Redis, and Alembic. Telegram polling
 - [Regression tests](test_tron_worker.py) — exercise payment matching, replay handling, and restocking with local fixtures.
 
 Run the offline suite with `python -m pip install -r requirements.txt pytest pytest-asyncio` followed by `python -m pytest -q`. Live merchant acceptance is a separate release check.
+
+## License
+
+This project is released under the [MIT License](LICENSE).
