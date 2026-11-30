@@ -104,3 +104,18 @@ async def test_dispatch_english_catalog_and_banned_user(monkeypatch):
     assert "blocked" in send.await_args.args[1].text
     await bot.session.close()
     await engine.dispose()
+
+def test_button_styles_in_telegram_payload():
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram import Bot
+    from bot.keyboards.payment_kb import get_payment_method_kb
+    from bot.keyboards.reply import get_main_menu_keyboard
+    import json
+    session = AiohttpSession()
+    bot = Bot("123456:offline", session=session)
+    for markup, kind, expected in (
+        (get_main_menu_keyboard(), "keyboard", {"success", "primary"}),
+        (get_payment_method_kb(1), "inline_keyboard", {"success", "danger", "primary"}),
+    ):
+        payload = json.loads(session.prepare_value(markup, bot=bot, files={}))
+        assert {btn["style"] for row in payload[kind] for btn in row} == expected

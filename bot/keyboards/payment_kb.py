@@ -26,11 +26,13 @@ def get_categories_kb(categories: List[Category]) -> InlineKeyboardMarkup:
     for cat in categories:
         builder.button(
             text=f"📂 {cat.name}",
+            style="primary",
             callback_data=f"category:{cat.id}",
         )
     builder.adjust(1)
     builder.button(
         text="🏠 بازگشت به منوی اصلی",
+        style="primary",
         callback_data="goto:main_menu",
     )
     builder.adjust(1)
@@ -53,11 +55,13 @@ def get_products_kb(products: List[Product], category_id: int) -> InlineKeyboard
 
         builder.button(
             text=f"🛒 {product.title} — {price_display} تومان",
+            style="primary",
             callback_data=f"select_product:{product.id}",
         )
     builder.adjust(1)
     builder.button(
         text="🔙 بازگشت به دسته‌بندی‌ها",
+        style="primary",
         callback_data="goto:categories",
     )
     builder.adjust(1)
@@ -73,10 +77,12 @@ def get_product_detail_kb(product_id: int, category_id: int) -> InlineKeyboardMa
     builder = InlineKeyboardBuilder()
     builder.button(
         text="💳 خرید این محصول",
+        style="primary",
         callback_data=f"select_product:{product_id}",
     )
     builder.button(
         text="🔙 بازگشت به محصولات",
+        style="primary",
         callback_data=f"category:{category_id}",
     )
     builder.adjust(1)
@@ -92,22 +98,27 @@ def get_payment_method_kb(product_id: int) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(
         text="💳 پرداخت آنلاین (درگاه زیبال)",
+        style="success",
         callback_data=f"pay_zibal:{product_id}",
     )
     builder.button(
         text="🪙 پرداخت با تتر — USDT (TRC20)",
+        style="success",
         callback_data=f"pay_usdt:{product_id}",
     )
     builder.button(
         text="👛 پرداخت از کیف پول",
+        style="success",
         callback_data=f"pay_wallet:{product_id}",
     )
     builder.button(
         text="🎟 اعمال کد تخفیف",
+        style="primary",
         callback_data=f"apply_discount:{product_id}",
     )
     builder.button(
         text="❌ انصراف",
+        style="danger",
         callback_data="cancel_payment",
     )
     builder.adjust(1)
@@ -123,10 +134,12 @@ def get_confirm_payment_kb(invoice_id: int, method: str) -> InlineKeyboardMarkup
     builder = InlineKeyboardBuilder()
     builder.button(
         text="✅ پرداخت کردم / ارسال TxID",
+        style="success",
         callback_data=f"confirm_payment:{invoice_id}:{method}",
     )
     builder.button(
         text="❌ انصراف از پرداخت",
+        style="danger",
         callback_data=f"cancel_invoice:{invoice_id}",
     )
     builder.adjust(1)
@@ -138,10 +151,12 @@ def get_zibal_link_kb(pay_url: str, invoice_id: int) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(
         text="🔗 پرداخت از طریق زیبال",
+        style="success",
         url=pay_url,
     )
     builder.button(
         text="❌ انصراف از پرداخت",
+        style="danger",
         callback_data=f"cancel_invoice:{invoice_id}",
     )
     builder.adjust(1)
@@ -153,6 +168,7 @@ def get_cancel_kb() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(
         text="❌ لغو",
+        style="danger",
         callback_data="cancel_payment",
     )
     builder.adjust(1)
