@@ -114,8 +114,16 @@ def test_button_styles_in_telegram_payload():
     session = AiohttpSession()
     bot = Bot("123456:offline", session=session)
     for markup, kind, expected in (
-        (get_main_menu_keyboard(), "keyboard", {"success", "primary"}),
+        (get_main_menu_keyboard(), "keyboard", {"success", "primary", "danger"}),
         (get_payment_method_kb(1), "inline_keyboard", {"success", "danger", "primary"}),
     ):
         payload = json.loads(session.prepare_value(markup, bot=bot, files={}))
         assert {btn["style"] for row in payload[kind] for btn in row} == expected
+
+
+def test_storefront_menu_layout():
+    from bot.keyboards.reply import get_main_menu_keyboard
+    for admin in (False, True):
+        rows = get_main_menu_keyboard(is_admin=admin).keyboard
+        colors = [[button.style for button in row] for row in rows]
+        assert colors == [["success"], ["primary", "primary"], ["danger"], ["primary"]] + ([["primary"]] if admin else [])
