@@ -1,55 +1,42 @@
 # AI Academy Bot
 
-فروشگاه تلگرامی سه‌زبانه برای فروش اشتراک و تحویل لایسنس، با پنل مدیریت، کیف پول، بازاریابی معرف و فرم مشاوره.
+A Telegram storefront for selling digital subscriptions in Persian, Arabic, and English. Customers choose a product, pay, and receive their license in the same private chat. Staff manage inventory, support tickets, referrals, and consultation requests from an admin menu.
 
-اگر مشتری پرداخت کند اما آخرین لایسنس لحظه‌ای پیش فروخته شده باشد، چه اتفاقی می‌افتد؟ ربات پرداخت را ثبت می‌کند، سفارش را در انتظار تحویل نگه می‌دارد و پس از شارژ موجودی، یک کلید به همان مشتری اختصاص می‌دهد. اگر ارسال تلگرام قطع شود، تلاش بعدی همان کلید را می‌فرستد. مشتری همیشه می‌تواند با `/licenses` به خریدهای خودش برگردد.
+## Try the demo
 
-## تجربه مشتری
+[Open AI Academy Bot in Telegram](https://t.me/ai_academy_shop_bot), send `/start`, then use `/language` to select English. Open **Buy an account** to browse the current catalog. Exploring the menu requires no payment. The demo runs while its host computer is online.
 
-| مرحله | رفتار ربات |
+![English customer keyboard preview generated from the bot layout](docs/menu-preview.svg)
+
+*Menu preview generated from the customer keyboard and its English translations. Telegram controls the final colors and spacing.*
+
+## What happens after checkout?
+
+| Event | Customer experience |
 | --- | --- |
-| ورود | انتخاب فارسی، عربی یا انگلیسی، ثبت معرف و بررسی عضویت در کانال |
-| خرید | مرور دسته‌ها، اعمال تخفیف و انتخاب زیبال، تتر روی TRON یا کیف پول |
-| تحویل | تطبیق پرداخت با فاکتور، تخصیص لایسنس و اعلام نتیجه در گفت‌وگوی خصوصی |
-| پس از خرید | یادآوری سه روز پیش از انقضا، تیکت پشتیبانی و درخواست مشاوره |
+| Zibal, TRC-20 USDT, or wallet payment confirmed | The order is settled and available license inventory is assigned. |
+| Payment confirmed while inventory is empty | The payment stays recorded. The fulfillment worker checks again after a restock. |
+| Telegram delivery fails | The bot retries delivery of the assigned key. Customers can also retrieve their keys with `/licenses`. |
+| Subscription approaches expiry | The customer receives a renewal reminder during the final three days. |
 
-## پشت پنل مدیریت
+The admin panel reports sales by product over rolling 24-hour, 7-day, and 30-day windows, with toman and USDT totals kept separate. Staff can review wallet withdrawals, define discount codes, respond to tickets, and send rate-limited broadcasts that resume after a restart.
 
-مدیر می‌تواند محصولات و موجودی لایسنس را مدیریت کند، فروش هر محصول را در بازه‌های ۲۴ ساعت، ۷ روز و ۳۰ روز ببیند و درخواست‌های برداشت را بررسی کند. گزارش‌ها درآمد تومانی و تتری را جدا نشان می‌دهند. برای تیم مشاوره، پرسش‌های وابسته به موضوع و فیلتر لیدها در دسترس‌اند. ارسال همگانی بعد از راه‌اندازی مجدد از آخرین نقطه ثبت‌شده ادامه می‌یابد.
+## Run locally
 
-## معماری
-
-| بخش | مسئولیت |
-| --- | --- |
-| [bot](bot/) | روترهای aiogram، زبان، کنترل دسترسی و صفحه‌کلیدها |
-| [services](services/) | تطبیق تراکنش، تسویه، تحویل و یادآوری انقضا |
-| [webhooks](webhooks/) | دریافت بازگشت زیبال و استعلام سمت سرور |
-| [database](database/) و [alembic](alembic/) | مدل‌های SQLAlchemy، داده‌های مالی و مهاجرت PostgreSQL |
-
-Redis وضعیت گفت‌وگو را نگه می‌دارد. ربات به روش polling به تلگرام وصل می‌شود. بازگشت زیبال به یک نشانی عمومی HTTPS نیاز دارد.
-
-## اجرای پروژه
-
-از [.env.example](.env.example) یک فایل `.env` بسازید و توکن ربات، مدیران و اطلاعات دیتابیس را تنظیم کنید. سپس:
+Copy [.env.example](.env.example) to `.env`. Set the bot token, administrator IDs, and a database password in both PostgreSQL settings and the connection URL. From the repository root:
 
 ```sh
 docker compose up -d --build
 docker compose logs --tail=100 app
 ```
 
-[راهنمای راه‌اندازی، عضویت اجباری، تنظیم پرداخت و فرمان‌های مدیریت](docs/operations.fa.md)
+The stack uses Python, aiogram, PostgreSQL, Redis, and Alembic. Telegram polling works without a public domain. Zibal callbacks require a reachable HTTPS endpoint.
 
-## آزمون
+## Explore the project
 
-```sh
-python -m pip install -r requirements.txt pytest pytest-asyncio
-python -m pytest -q
-```
+- [Operations guide](docs/operations.md) — configure payments, channel membership, inventory, and admin commands.
+- [Technical handover](docs/handover.md) — architecture, demo walkthrough, historical evidence, and release checks.
+- [Payment settlement](services/payment_settlement.py) — how a confirmed invoice becomes an assigned license.
+- [Regression tests](test_tron_worker.py) — exercise payment matching, replay handling, and restocking with local fixtures.
 
-آزمون‌ها مسیرهایی مانند تکرار تأیید پرداخت، کمبود موجودی، خطای ارسال تلگرام، پورسانت و دسترسی کاربر مسدودشده را با داده آزمایشی بررسی می‌کنند. برای پذیرش عملیاتی زیبال، یک خرید آزمایشی روی دامنه و پذیرنده مقصد انجام دهید و مبلغ و شناسه فاکتور را با گزارش درگاه تطبیق دهید.
-
-## بررسی نسخه برای تحویل
-
-[مسیر خرید، سناریوی نمایش، تاریخچه مستند مرداد و شهریور ۱۴۰۵ و عیب‌یابی دکمه‌ها](docs/handover.fa.md)
-
-برای یک دموی کوتاه، با حساب مدیر موجودی یک محصول را ثبت کنید. سپس با حساب مشتری از کیف پول آزمایشی خرید کنید و کلید دریافتی را با خروجی `/licenses` مقایسه کنید. در پایان، همان فروش را در گزارش مدیر پیدا کنید. این مسیر سه بخش اصلی پروژه را در یک خرید نشان می‌دهد: کسر اعتبار، تخصیص موجودی و ثبت فروش.
+Run the offline suite with `python -m pip install -r requirements.txt pytest pytest-asyncio` followed by `python -m pytest -q`. Live merchant acceptance is a separate release check.
